@@ -1,15 +1,19 @@
-# One-click deploy on Render (Dashboard → New → Blueprint → pick this repository).
+# One-click deploy on Render (Dashboard → New → Blueprint → pick this repository, or the
+# "Deploy to Render" button in the README).
 # SQLite lives on a persistent disk at /data, which needs a paid instance type.
 services:
   - type: web
-    name: kedai
+    name: sini-mart
     runtime: docker
+    region: singapore
     plan: starter
     healthCheckPath: /login
     envVars:
       - key: KEDAI_DB
         value: sqlite:///data/kedai.db
+      - key: RUST_LOG
+        value: kedai=info
     disk:
-      name: kedai-data
+      name: sini-mart-data
       mountPath: /data
       sizeGB: 1

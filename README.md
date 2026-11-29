@@ -29,8 +29,12 @@ open a shift on the POS before the first sale, or turn shifts off in Settings �
 
 ## Deploy
 
-The repository includes a `Dockerfile` and a Render blueprint (`render.yaml`): on render.com choose
-**New → Blueprint** and pick this repository. The SQLite database lives on a persistent disk at `/data`.
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/celechrom/kedai-pos)
+
+The repository includes a `Dockerfile` and a Render blueprint (`render.yaml`): use the button above, or on
+render.com choose **New → Blueprint** and pick this repository. It runs one web service in Singapore with a
+1 GB persistent disk at `/data` for the SQLite database (a paid instance type is needed for the disk). The
+first build compiles Rust and takes several minutes. Back up `/data/kedai.db` from the Render shell.
 
 ## What's in it
 
