@@ -36,6 +36,8 @@ pub fn router() -> Router<AppState> {
         .route("/settings/payment-types/new", get(pay_new).post(pay_create))
         .route("/settings/payment-types/{id}", get(pay_edit).post(pay_update))
         .route("/settings/payment-types/{id}/delete", post(pay_delete))
+        .route("/settings/payment-types/{id}/qr", post(pay_qr_upload))
+        .route("/settings/payment-types/{id}/qr/delete", post(pay_qr_delete))
         .route("/settings/loyalty", get(loyalty).post(loyalty_save))
         .route("/settings/taxes", get(tax_list))
         .route("/settings/taxes/new", get(tax_new).post(tax_create))
@@ -313,7 +315,7 @@ async fn ticket_delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>
 
 // ---------------- payment types ----------------
 
-const METHODS: &[(&str, &str)] = &[("cash", "Cash"), ("card", "Card"), ("check", "Check"), ("other", "Other")];
+const METHODS: &[(&str, &str)] = &[("cash", "Cash"), ("card", "Card"), ("qr", "QR payment (DuitNow)"), ("check", "Check"), ("other", "Other")];
 
 /// Cash rounding steps in hundredths of the currency unit: 0.05, 0.10, 0.50, 1.00.
 const ROUNDING_STEPS: [i64; 4] = [5, 10, 50, 100];
@@ -418,7 +420,7 @@ async fn pay_list(ctx: Ctx, State(st): State<AppState>) -> AppResult<Html<String
 const PAY_FORM_JS: &str = "(function(){var m=document.querySelector('select[name=method]'),c=document.querySelector('[data-cash-only]');\
     if(!m||!c)return;function u(){c.hidden=m.value!=='cash'}m.addEventListener('change',u);u()})()";
 
-fn pay_form(ctx: &Ctx, p: Option<&PayType>) -> Html<String> {
+fn pay_form(ctx: &Ctx, p: Option<&PayType>, qr_at: Option<i64>) -> Html<String> {
     let title = if p.is_some() { ctx.t("Edit payment type") } else { ctx.t("New payment type") };
     let action = p.map(|p| format!("/settings/payment-types/{}", p.id)).unwrap_or("/settings/payment-types/new".into());
     let rounding = p.map(|p| p.rounding).unwrap_or(0);
@@ -455,7 +457,24 @@ fn pay_form(ctx: &Ctx, p: Option<&PayType>) -> Html<String> {
             }
             div.form-actions { button.btn.primary type="submit" { (ctx.t("Save")) } a.btn href="/settings/payment-types" { (ctx.t("Cancel")) } }
         }
-        @if let Some(p) = p { p { (ui::post_button(&format!("/settings/payment-types/{}/delete", p.id), ctx.t("Delete payment type"), "danger", Some(ctx.t("Delete this payment type?")))) } }
+        @if let Some(p) = p {
+            @if p.method == "qr" {
+                div.card style="max-width:760px" {
+                    h2 { (ctx.t("QR code")) }
+                    p.muted { (ctx.t("Upload your shop's DuitNow QR (or any payment QR). The POS shows it to the customer with the amount to pay, and the cashier confirms when the payment arrives.")) }
+                    @if let Some(at) = qr_at {
+                        img src=(format!("/pos/qr/{}?v={at}", p.id)) alt=(ctx.t("QR code")) style="width:200px;height:auto;border-radius:10px;background:#fff;padding:8px;border:1px solid var(--line)";
+                        p { (ui::post_button(&format!("/settings/payment-types/{}/qr/delete", p.id), ctx.t("Remove QR code"), "danger small", Some(ctx.t("Remove this QR code?")))) }
+                    }
+                    form method="post" enctype="multipart/form-data" action=(format!("/settings/payment-types/{}/qr", p.id)) style="display:flex;gap:8px;flex-wrap:wrap;align-items:center" {
+                        input type="file" name="image" accept="image/png,image/jpeg,image/webp" required;
+                        button.btn.primary type="submit" { @if qr_at.is_some() { (ctx.t("Replace QR code")) } @else { (ctx.t("Upload QR code")) } }
+                    }
+                    p.muted { (ctx.t("PNG, JPEG or WebP, up to 1 MB.")) }
+                }
+            }
+            p { (ui::post_button(&format!("/settings/payment-types/{}/delete", p.id), ctx.t("Delete payment type"), "danger", Some(ctx.t("Delete this payment type?")))) }
+        }
         script { (ui::raw(PAY_FORM_JS)) }
     })
 }
@@ -510,7 +529,7 @@ fn pay_clean(ctx: &Ctx, f: &PayForm, current_rounding: i64) -> AppResult<PayClea
 
 async fn pay_new(ctx: Ctx) -> AppResult<Html<String>> {
     ctx.require("settings")?;
-    Ok(pay_form(&ctx, None))
+    Ok(pay_form(&ctx, None, None))
 }
 
 async fn pay_create(ctx: Ctx, State(st): State<AppState>, Form(f): Form<PayForm>) -> AppResult<Redirect> {
@@ -543,7 +562,8 @@ async fn load_pay(st: &AppState, ctx: &Ctx, id: i64) -> AppResult<PayType> {
 async fn pay_edit(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Html<String>> {
     ctx.require("settings")?;
     let p = load_pay(&st, &ctx, id).await?;
-    Ok(pay_form(&ctx, Some(&p)))
+    let qr_at: Option<i64> = sqlx::query_scalar("SELECT updated_at FROM payment_qr WHERE payment_type_id = ?").bind(id).fetch_optional(&st.db).await?;
+    Ok(pay_form(&ctx, Some(&p), qr_at))
 }
 
 async fn pay_update(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>, Form(f): Form<PayForm>) -> AppResult<Redirect> {
@@ -561,6 +581,51 @@ async fn pay_update(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>, F
         .execute(&st.db)
         .await?;
     Ok(Redirect::to("/settings/payment-types"))
+}
+
+/// Image type from the file's first bytes; only PNG, JPEG and WebP are accepted.
+fn image_type(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+async fn pay_qr_upload(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>, mut mp: axum::extract::Multipart) -> AppResult<Redirect> {
+    ctx.require("settings")?;
+    load_pay(&st, &ctx, id).await?;
+    let mut data: Option<Vec<u8>> = None;
+    while let Some(field) = mp.next_field().await.map_err(|_| bad(ctx.t("The upload didn't arrive in one piece. Try again.")))? {
+        if field.name() == Some("image") {
+            let bytes = field.bytes().await.map_err(|_| bad(ctx.t("The upload didn't arrive in one piece. Try again.")))?;
+            data = Some(bytes.to_vec());
+        }
+    }
+    let Some(data) = data.filter(|d| !d.is_empty()) else { return Err(bad(ctx.t("Choose an image to upload."))) };
+    if data.len() > 1024 * 1024 {
+        return Err(bad(ctx.t("The image is larger than 1 MB.")));
+    }
+    let Some(ct) = image_type(&data) else { return Err(bad(ctx.t("Upload a PNG, JPEG or WebP image."))) };
+    sqlx::query("INSERT OR REPLACE INTO payment_qr (payment_type_id, content_type, data, updated_at) VALUES (?,?,?,?)")
+        .bind(id)
+        .bind(ct)
+        .bind(data)
+        .bind(timeutil::now())
+        .execute(&st.db)
+        .await?;
+    Ok(Redirect::to(&format!("/settings/payment-types/{id}")))
+}
+
+async fn pay_qr_delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Redirect> {
+    ctx.require("settings")?;
+    load_pay(&st, &ctx, id).await?;
+    sqlx::query("DELETE FROM payment_qr WHERE payment_type_id = ?").bind(id).execute(&st.db).await?;
+    Ok(Redirect::to(&format!("/settings/payment-types/{id}")))
 }
 
 async fn pay_delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Redirect> {
@@ -1509,6 +1574,19 @@ pub const MS: crate::i18n::Dict = &[
     ("Card", "Kad"),
     ("Check", "Cek"),
     ("Other", "Lain-lain"),
+    ("QR payment (DuitNow)", "Bayaran QR (DuitNow)"),
+    ("QR code", "Kod QR"),
+    ("Upload your shop's DuitNow QR (or any payment QR). The POS shows it to the customer with the amount to pay, and the cashier confirms when the payment arrives.",
+     "Muat naik kod QR DuitNow kedai anda (atau mana-mana QR bayaran). POS menunjukkannya kepada pelanggan bersama jumlah perlu dibayar, dan juruwang mengesahkan apabila bayaran diterima."),
+    ("Remove QR code", "Buang kod QR"),
+    ("Remove this QR code?", "Buang kod QR ini?"),
+    ("Replace QR code", "Ganti kod QR"),
+    ("Upload QR code", "Muat naik kod QR"),
+    ("PNG, JPEG or WebP, up to 1 MB.", "PNG, JPEG atau WebP, sehingga 1 MB."),
+    ("The upload didn't arrive in one piece. Try again.", "Muat naik tidak lengkap. Cuba lagi."),
+    ("Choose an image to upload.", "Pilih imej untuk dimuat naik."),
+    ("The image is larger than 1 MB.", "Imej lebih besar daripada 1 MB."),
+    ("Upload a PNG, JPEG or WebP image.", "Muat naik imej PNG, JPEG atau WebP."),
     ("Enter at most 3 tip percentages, separated by commas.", "Masukkan paling banyak 3 peratusan tip, dipisahkan dengan koma."),
     ("Each tip percentage must be a number above 0 and at most 100, like 10,15,20.", "Setiap peratusan tip mestilah nombor melebihi 0 dan tidak melebihi 100, seperti 10,15,20."),
     ("Each tip percentage must be different.", "Setiap peratusan tip mestilah berbeza."),

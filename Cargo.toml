@@ -23,3 +23,9 @@ tower-http = { version = "0.6", features = ["fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+# LHDN MyInvois e-invoicing (src/einvoice.rs): QR codes, signing certificate (.p12 or PEM), RSA-SHA256 signature
+base64 = "0.22"
+p12-keystore = "0.4"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+x509-parser = "0.18"

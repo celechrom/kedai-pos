@@ -45,6 +45,103 @@ pub fn router() -> Router<AppState> {
         .route("/pos/shift/close", post(shift_close))
         .route("/pos/clock", post(clock))
         .route("/pos/customers", get(cust_search).post(cust_create))
+        .route("/pos/sync", post(pos_sync))
+        .route("/pos/qr/{id}", get(payment_qr))
+        .route("/pos-sw.js", get(service_worker))
+}
+
+/// The till's offline helper. Served from the site root so it may control /pos.
+async fn service_worker() -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../../static/pos-sw.js"),
+    )
+        .into_response()
+}
+
+/// A payment type's QR image (e.g. the shop's DuitNow QR), for the till.
+async fn payment_qr(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+    if ctx.require_pos().is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let img: Option<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT q.content_type, q.data FROM payment_qr q JOIN payment_types p ON p.id = q.payment_type_id WHERE q.payment_type_id = ? AND p.business_id = ?",
+    )
+    .bind(id)
+    .bind(ctx.business_id)
+    .fetch_optional(&st.db)
+    .await
+    .ok()
+    .flatten();
+    match img {
+        Some((ct, data)) => ([(axum::http::header::CONTENT_TYPE, ct), (axum::http::header::CACHE_CONTROL, "private, max-age=3600".into())], data).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncItem {
+    #[serde(default)]
+    pin: Option<String>,
+    #[serde(default)]
+    ticket_id: Option<i64>,
+    sale: sales::SaleInput,
+}
+
+#[derive(Deserialize)]
+struct SyncIn {
+    device_id: i64,
+    sales: Vec<SyncItem>,
+}
+
+/// Uploads sales the till took while offline. Each sale is recorded on its own (one failure doesn't block
+/// the rest) and is idempotent on its client id, so the till can safely retry.
+async fn pos_sync(ctx: Ctx, State(st): State<AppState>, Json(b): Json<SyncIn>) -> PosResult<Json<Value>> {
+    ctx.require_pos().map_err(|_| no_pos())?;
+    let dev = device(&st, &ctx, b.device_id).await?;
+    let mut out = Vec::new();
+    for mut item in b.sales.into_iter().take(50) {
+        item.sale.store_id = dev.store_id;
+        item.sale.device_id = Some(dev.id);
+        let uuid = item.sale.client_uuid.clone().unwrap_or_default();
+        // the cashier's PIN may have changed since; fall back to the signed-in employee
+        let who = match actor(&st, &ctx, item.pin.as_deref(), dev.store_id).await {
+            Ok(a) => a.id,
+            Err(_) => ctx.employee_id,
+        };
+        let res = async {
+            let mut tx = st.db.begin().await?;
+            let r = sales::record_sale(&mut tx, ctx.business_id, who, &item.sale, Mode::Sync).await?;
+            if let Some(tid) = item.ticket_id {
+                sqlx::query("DELETE FROM open_tickets WHERE id = ? AND business_id = ? AND store_id = ?")
+                    .bind(tid)
+                    .bind(ctx.business_id)
+                    .bind(dev.store_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            anyhow::Ok(r)
+        }
+        .await;
+        match res {
+            Ok(r) => {
+                webhooks::fire(&st, ctx.business_id, "receipts.created", json!({ "receipt_id": r.receipt_id, "number": r.number, "kind": "sale", "total": r.total, "offline": true }));
+                out.push(json!({ "client_uuid": uuid, "ok": true, "receipt_id": r.receipt_id, "number": r.number }));
+            }
+            Err(e) => {
+                let msg = sales::rejection(&e).unwrap_or_else(|| {
+                    tracing::error!("offline sync failed: {e:#}");
+                    t("Something went wrong. Try again.").to_string()
+                });
+                out.push(json!({ "client_uuid": uuid, "ok": false, "error": msg }));
+            }
+        }
+    }
+    Ok(Json(json!({ "results": out })))
 }
 
 // ---------------- JSON errors ----------------
@@ -209,6 +306,7 @@ async fn pos_page(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
                     title { "POS · " (ui::BRAND) }
                     link rel="icon" type="image/png" href="/static/brand/icon-192.png";
                     link rel="stylesheet" href="/static/app.css";
+                    link rel="manifest" href="/static/pos.webmanifest";
                 }
                 body.pos {
                     header.topbar {
@@ -216,6 +314,7 @@ async fn pos_page(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
                         h1.app-title #pos-title { "POS" }
                         span.biz #pos-who {}
                         span.spacer {}
+                        span #pos-net {}
                         span #pos-shift {}
                         (bt("btn-tickets", "Held sales"))
                         (bt("btn-clock", "Clock in/out"))
@@ -253,6 +352,7 @@ async fn pos_page(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
                     }
                     dialog #dlg {}
                     script { (maud::PreEscaped(format!("window.SM_POS={};", json!({ "device": dev })))) }
+                    script src="/static/escpos.js" {}
                     script src="/static/pos.js" {}
                 }
             }
@@ -341,8 +441,9 @@ async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
             .bind(ctx.business_id)
             .fetch_all(&st.db)
             .await?;
-    let pays: Vec<(i64, String, String, i64, bool, String)> = sqlx::query_as(
-        "SELECT id, name, method, rounding, tips_enabled, tips_presets FROM payment_types WHERE business_id = ? ORDER BY sort, id",
+    let pays: Vec<(i64, String, String, i64, bool, String, Option<i64>)> = sqlx::query_as(
+        "SELECT p.id, p.name, p.method, p.rounding, p.tips_enabled, p.tips_presets, q.updated_at FROM payment_types p \
+         LEFT JOIN payment_qr q ON q.payment_type_id = p.id WHERE p.business_id = ? ORDER BY p.sort, p.id",
     )
     .bind(ctx.business_id)
     .fetch_all(&st.db)
@@ -362,6 +463,35 @@ async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
     .fetch_all(&st.db)
     .await?;
 
+    // for totals, customer lookup and printing while offline
+    let tax_rows: Vec<(i64, i64, String, f64, String)> = sqlx::query_as(
+        "SELECT it.item_id, t.id, t.name, t.rate, t.kind FROM item_taxes it JOIN taxes t ON t.id = it.tax_id WHERE t.business_id = ?",
+    )
+    .bind(ctx.business_id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut taxes_by_item = serde_json::Map::new();
+    for (item_id, tid, name, rate, kind) in tax_rows {
+        if let Value::Array(a) = taxes_by_item.entry(item_id.to_string()).or_insert_with(|| Value::Array(vec![])) {
+            a.push(json!({ "id": tid, "name": name, "rate": rate, "included": kind == "included" }));
+        }
+    }
+    let exempt: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT x.tax_id, x.dining_option_id FROM tax_dining_exempt x JOIN taxes t ON t.id = x.tax_id WHERE t.business_id = ?",
+    )
+    .bind(ctx.business_id)
+    .fetch_all(&st.db)
+    .await?;
+    let recent_customers: Vec<(i64, String, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT id, name, phone, email, points, visits FROM customers WHERE business_id = ? ORDER BY last_visit DESC NULLS LAST, id DESC LIMIT 300",
+    )
+    .bind(ctx.business_id)
+    .fetch_all(&st.db)
+    .await?;
+    let shop: (String, String, String) = sqlx::query_as("SELECT name, address, phone FROM stores WHERE id = ?")
+        .bind(dev.store_id)
+        .fetch_one(&st.db)
+        .await?;
     let items_json: Vec<Value> = items
         .iter()
         .filter_map(|it| {
@@ -399,8 +529,14 @@ async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
         "modifiers": mods.iter().map(|(id, n)| json!({ "id": id, "name": n,
             "options": opts.iter().filter(|o| o.1 == *id).map(|o| json!({ "id": o.0, "name": o.2, "price": o.3 })).collect::<Vec<_>>() })).collect::<Vec<_>>(),
         "discounts": discounts.iter().map(|(id, n, k, v, r)| json!({ "id": id, "name": n, "kind": k, "value": v, "restricted": r })).collect::<Vec<_>>(),
-        "payment_types": pays.iter().map(|(id, n, m, r, te, tp)| json!({ "id": id, "name": n, "method": m,
-            "rounding": if m == "cash" { *r } else { 0 }, "tips": if *te { presets(tp) } else { vec![] }, "tips_enabled": te })).collect::<Vec<_>>(),
+        "payment_types": pays.iter().map(|(id, n, m, r, te, tp, qr)| json!({ "id": id, "name": n, "method": m,
+            "rounding": if m == "cash" { *r } else { 0 }, "tips": if *te { presets(tp) } else { vec![] }, "tips_enabled": te,
+            "qr": qr.map(|at| format!("/pos/qr/{id}?v={at}")) })).collect::<Vec<_>>(),
+        "taxes": taxes_by_item,
+        "tax_exempt": exempt,
+        "customers": recent_customers.iter().map(|(id, n, ph, em, pts, v)| json!({ "id": id, "name": n, "phone": ph, "email": em, "points": pts, "visits": v })).collect::<Vec<_>>(),
+        "shop": { "name": shop.0, "address": shop.1, "phone": shop.2, "header": b.receipt_header, "footer": b.receipt_footer,
+                  "show_customer": b.receipt_show_customer, "currency_symbol": b.currency_symbol, "decimals": b.currency_decimals },
         "dining_options": dining.iter().map(|(id, n)| json!({ "id": id, "name": n })).collect::<Vec<_>>(),
         "predefined_tickets": predefined.iter().map(|(n,)| n.clone()).collect::<Vec<_>>(),
         "t": i18n::client_table(&b.language, MS_CLIENT),
@@ -681,9 +817,19 @@ async fn receipt_json(st: &AppState, ctx: &Ctx, id: i64) -> PosResult<Value> {
     .fetch_all(&st.db)
     .await?;
     let mods: Vec<(i64, String)> = sqlx::query_as("SELECT line_id, name FROM receipt_line_modifiers WHERE receipt_id = ?").bind(r.id).fetch_all(&st.db).await?;
-    let pays: Vec<(String, i64)> = sqlx::query_as("SELECT name, amount FROM receipt_payments WHERE receipt_id = ?").bind(r.id).fetch_all(&st.db).await?;
+    let pays: Vec<(String, i64, String)> = sqlx::query_as("SELECT name, amount, reference FROM receipt_payments WHERE receipt_id = ?").bind(r.id).fetch_all(&st.db).await?;
     let refunds: Vec<(i64, String)> = sqlx::query_as("SELECT id, number FROM receipts WHERE refund_of = ? AND cancelled = 0").bind(r.id).fetch_all(&st.db).await?;
+    // the buyer can ask for their own e-invoice from a QR on the receipt (None until e-invoicing is set up)
+    let einvoice_url = if r.kind == "sale" && !r.cancelled {
+        crate::einvoice::receipt_request_url(&st.db, ctx.business_id, r.id).await.unwrap_or_else(|e| {
+            tracing::warn!("e-invoice link for receipt {}: {e:#}", r.id);
+            None
+        })
+    } else {
+        None
+    };
     Ok(json!({
+        "einvoice_url": einvoice_url,
         "id": r.id, "number": r.number, "kind": r.kind, "at": ctx.dt(r.created_at), "gross": r.gross, "discount": r.discount,
         "tax_added": r.tax_added, "tax_included": r.tax_included, "total": r.total, "tip": r.tip, "rounding": r.rounding,
         "collected": r.total + r.tip + r.rounding, "points_earned": r.points_earned, "points_redeemed": r.points_redeemed,
@@ -691,7 +837,7 @@ async fn receipt_json(st: &AppState, ctx: &Ctx, id: i64) -> PosResult<Value> {
         "lines": lines.iter().map(|(lid, n, v, q, rq, up, net)| json!({ "id": lid, "name": n, "variant": v, "quantity": q,
             "refunded": rq, "unit_price": up, "net": net,
             "modifiers": mods.iter().filter(|m| m.0 == *lid).map(|m| m.1.clone()).collect::<Vec<_>>() })).collect::<Vec<_>>(),
-        "payments": pays.iter().map(|(n, a)| json!({ "name": n, "amount": a })).collect::<Vec<_>>(),
+        "payments": pays.iter().map(|(n, a, rf)| json!({ "name": n, "amount": a, "reference": rf })).collect::<Vec<_>>(),
         "refunds": refunds.iter().map(|(id, n)| json!({ "id": id, "number": n })).collect::<Vec<_>>(),
     }))
 }
@@ -796,11 +942,20 @@ async fn pos_print(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) ->
                 @if amt("tip") != 0 { div.r { span { (ctx.t("Tip")) } span { (m("tip")) } } }
                 @if amt("rounding") != 0 { div.r { span { (ctx.t("Rounding")) } span { (m("rounding")) } } }
                 @if amt("tip") != 0 || amt("rounding") != 0 { div.r.b { span { (ctx.t("Paid")) } span { (m("collected")) } } }
-                @for p in r["payments"].as_array().into_iter().flatten() { div.r { span { (p["name"].as_str().unwrap_or("")) } span { (ctx.money(p["amount"].as_i64().unwrap_or(0))) } } }
+                @for p in r["payments"].as_array().into_iter().flatten() {
+                    div.r { span { (p["name"].as_str().unwrap_or(""))
+                        @if let Some(rf) = p["reference"].as_str().filter(|x| !x.is_empty()) { " (" (rf) ")" } }
+                        span { (ctx.money(p["amount"].as_i64().unwrap_or(0))) } }
+                }
                 @if b.receipt_show_customer && r["customer"].is_string() {
                     hr;
                     @if amt("points_earned") > 0 { div.r { span { (ctx.t("Points earned")) } span { (m("points_earned")) } } }
                     @if amt("points_redeemed") > 0 { div.r { span { (ctx.t("Points used")) } span { (m("points_redeemed")) } } }
+                }
+                @if let Some(url) = r["einvoice_url"].as_str() {
+                    hr;
+                    p.c { (ctx.t("Need an e-invoice? Scan this code this month.")) }
+                    div.c style="width:150px;margin:0 auto" { (maud::PreEscaped(crate::einvoice::qr_svg(url))) }
                 }
                 @if !b.receipt_footer.is_empty() { hr; p.c { (b.receipt_footer) } }
                 p.c.np { button onclick="window.print()" { (ctx.t("Print")) } " " button onclick="window.close()" { (ctx.t("Close")) } }
@@ -1075,6 +1230,7 @@ pub const MS: crate::i18n::Dict = &[
     ("The time clock is turned off in Settings → Features.", "Jam waktu dimatikan di Tetapan → Ciri-ciri."),
     ("Enter your PIN.", "Masukkan PIN anda."),
     ("Enter the customer's name.", "Masukkan nama pelanggan."),
+    ("Need an e-invoice? Scan this code this month.", "Perlukan e-invois? Imbas kod ini dalam bulan ini."),
 ];
 
 /// Malay translations of the POS script's text (static/pos.js), sent to the browser with the menu data.
@@ -1083,8 +1239,12 @@ pub const MS_CLIENT: crate::i18n::Dict = &[
     ("Actual cash in the drawer", "Tunai sebenar dalam laci"),
     ("Add", "Tambah"),
     ("All items", "Semua item"),
+    ("All sales are sent.", "Semua jualan sudah dihantar."),
     ("Amount", "Jumlah"),
+    ("An item on this sale is no longer on this till.", "Satu item dalam jualan ini sudah tiada di kaunter ini."),
     ("Apply", "Guna"),
+    ("Approval code or reference (optional)", "Kod kelulusan atau rujukan (pilihan)"),
+    ("Ask the customer to scan and pay {}.", "Minta pelanggan imbas dan bayar {}."),
     ("CANCELLED", "DIBATALKAN"),
     ("Cash in the drawer", "Tunai dalam laci"),
     ("Cash payments", "Bayaran tunai"),
@@ -1115,6 +1275,7 @@ pub const MS_CLIENT: crate::i18n::Dict = &[
     ("Discounts ({})", "Diskaun ({})"),
     ("Don't use", "Jangan guna"),
     ("Email", "E-mel"),
+    ("Enter a price for {}.", "Masukkan harga untuk {}."),
     ("Expected cash", "Tunai dijangka"),
     ("Expected {}, counted {}, difference {}.", "Dijangka {}, dikira {}, perbezaan {}."),
     ("From {}", "Dari {}"),
@@ -1129,11 +1290,13 @@ pub const MS_CLIENT: crate::i18n::Dict = &[
     ("More", "Tambah satu"),
     ("Name", "Nama"),
     ("Name, phone, email or code", "Nama, telefon, e-mel atau kod"),
+    ("Needs attention", "Perlu perhatian"),
     ("New customer", "Pelanggan baharu"),
     ("New sale", "Jualan baharu"),
     ("No customers found.", "Tiada pelanggan dijumpai."),
     ("No discounts yet. Add them in the back office under Items → Discounts.", "Belum ada diskaun. Tambahkannya di pejabat belakang di Item → Diskaun."),
     ("No held sales.", "Tiada jualan ditahan."),
+    ("No internet connection.", "Tiada sambungan internet."),
     ("No item with barcode or SKU {}.", "Tiada item dengan kod bar atau SKU {}."),
     ("No items match.", "Tiada item sepadan."),
     ("No items yet. Add items in the back office.", "Belum ada item. Tambah item di pejabat belakang."),
@@ -1141,6 +1304,9 @@ pub const MS_CLIENT: crate::i18n::Dict = &[
     ("No tip", "Tiada tip"),
     ("Note", "Nota"),
     ("OK", "OK"),
+    ("Offline", "Luar talian"),
+    ("Offline sales", "Jualan luar talian"),
+    ("Older receipts need an internet connection.", "Resit lama memerlukan sambungan internet."),
     ("Only {} of {} in stock.", "Hanya {} {} dalam stok."),
     ("Open shift", "Buka syif"),
     ("Opened {} by {}", "Dibuka {} oleh {}"),
@@ -1150,12 +1316,15 @@ pub const MS_CLIENT: crate::i18n::Dict = &[
     ("Pay in", "Masuk tunai"),
     ("Pay in / pay out", "Masuk / keluar tunai"),
     ("Pay out", "Keluar tunai"),
+    ("Payment is short by {}.", "Bayaran kurang sebanyak {}."),
+    ("Payment received", "Bayaran diterima"),
     ("Phone", "Telefon"),
     ("Points to earn", "Mata akan diperoleh"),
     ("Points to use (as money)", "Mata untuk digunakan (sebagai wang)"),
     ("Price", "Harga"),
     ("Print", "Cetak"),
     ("Print receipt", "Cetak resit"),
+    ("Printer", "Pencetak"),
     ("Problem", "Masalah"),
     ("Quantity", "Kuantiti"),
     ("Receipt", "Resit"),
@@ -1168,31 +1337,39 @@ pub const MS_CLIENT: crate::i18n::Dict = &[
     ("Remove", "Buang"),
     ("Remove from sale", "Buang dari jualan"),
     ("Request failed ({})", "Permintaan gagal ({})"),
+    ("Retry", "Cuba lagi"),
     ("Rounding", "Pembundaran"),
     ("Sale complete", "Jualan selesai"),
     ("Sale {}", "Jualan {}"),
     ("Save", "Simpan"),
+    ("Saved on this device without internet. It will be sent automatically when the connection is back.", "Disimpan pada peranti ini tanpa internet. Ia akan dihantar secara automatik apabila sambungan pulih."),
     ("Scan a barcode or tap items to add them.", "Imbas kod bar atau ketik item untuk menambahnya."),
+    ("Send now", "Hantar sekarang"),
     ("Shift", "Syif"),
     ("Shift closed", "Syif ditutup"),
     ("Shift open", "Syif dibuka"),
     ("Shift opened.", "Syif telah dibuka."),
+    ("Sign in again to send offline sales.", "Log masuk semula untuk menghantar jualan luar talian."),
     ("Signed out", "Telah log keluar"),
     ("Starting cash", "Tunai permulaan"),
     ("Subtotal", "Subjumlah"),
     ("Switch cashier", "Tukar juruwang"),
     ("Tax", "Cukai"),
     ("The sale is empty.", "Jualan kosong."),
+    ("These sales were taken without internet. They are kept on this device until the server records them.", "Jualan ini dibuat tanpa internet. Ia disimpan pada peranti ini sehingga pelayan merekodkannya."),
+    ("This device is out of storage for offline sales.", "Peranti ini kehabisan ruang untuk jualan luar talian."),
     ("Tip", "Tip"),
     ("To pay", "Perlu dibayar"),
     ("Total", "Jumlah"),
     ("Use", "Guna"),
     ("Use points", "Guna mata"),
     ("Variable", "Berubah-ubah"),
+    ("Waiting to send", "Menunggu untuk dihantar"),
     ("Weight / quantity", "Berat / kuantiti"),
     ("cancelled", "dibatalkan"),
     ("e.g. no ice", "cth. tanpa ais"),
     ("earned {} in points", "memperoleh {} mata"),
+    ("offline", "luar talian"),
     ("refunded {}", "dibayar balik {}"),
     ("restricted", "terhad"),
     ("up to {}", "sehingga {}"),
@@ -1200,4 +1377,7 @@ pub const MS_CLIENT: crate::i18n::Dict = &[
     ("{} clocked out at {} (worked {}).", "{} keluar kerja pada {} (bekerja {})."),
     ("{} has {} in points.", "{} mempunyai {} mata."),
     ("{} items in this sale are no longer sold here.", "{} item dalam jualan ini tidak lagi dijual di sini."),
+    ("{} need attention", "{} perlu perhatian"),
+    ("{} offline sales sent.", "{} jualan luar talian dihantar."),
+    ("{} to send", "{} untuk dihantar"),
 ];

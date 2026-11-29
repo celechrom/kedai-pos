@@ -38,6 +38,9 @@ pub struct LineInput {
 pub struct PaymentInput {
     pub payment_type_id: i64,
     pub amount: i64,
+    /// Card approval code, DuitNow reference, etc.
+    #[serde(default)]
+    pub reference: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +65,13 @@ pub struct SaleInput {
     pub tip: i64,
     #[serde(default)]
     pub payments: Vec<PaymentInput>,
+    /// Offline sales only (Mode::Sync): unique id made by the till, when it happened, and its receipt number.
+    #[serde(default)]
+    pub client_uuid: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub number: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -96,10 +106,14 @@ pub fn round_cash(amount: i64, step: i64) -> i64 {
 }
 
 /// `Quote` computes the totals without writing anything or checking payments and shifts.
+/// `Sync` records a sale the till already completed offline: the money was taken, so it keeps the
+/// till's prices, time and receipt number, doesn't need an open shift, accepts items removed since,
+/// records payments as tendered, and is idempotent on `client_uuid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Quote,
     Commit,
+    Sync,
 }
 
 /// A business-rule failure the cashier should see (as opposed to an internal error).
@@ -202,6 +216,27 @@ pub async fn record_sale(
     if input.lines.is_empty() {
         return reject(t("The ticket is empty."));
     }
+    let sync = mode == Mode::Sync;
+    if sync {
+        let Some(uuid) = input.client_uuid.as_deref().filter(|u| !u.trim().is_empty() && u.len() <= 64) else {
+            return reject(t("An offline sale is missing its id."));
+        };
+        // already synced: hand back the same receipt instead of recording it twice
+        let existing: Option<(i64, String, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT id, number, gross, discount, net, tax_added, tax_included, total, tip, rounding, points_earned, points_redeemed \
+             FROM receipts WHERE business_id = ? AND client_uuid = ?",
+        )
+        .bind(business_id)
+        .bind(uuid)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((id, number, gross, discount, net, tax_added, tax_included, total, tip, rounding, earned, redeemed)) = existing {
+            return Ok(SaleResult {
+                receipt_id: id, number, gross, discount, net, tax_added, tax_included, total, tip, rounding,
+                due: total + tip + rounding, change: 0, points_earned: earned, points_redeemed: redeemed,
+            });
+        }
+    }
     let store_ok: Option<i64> = sqlx::query_scalar("SELECT id FROM stores WHERE id = ? AND business_id = ?")
         .bind(input.store_id)
         .bind(business_id)
@@ -276,18 +311,21 @@ pub async fn record_sale(
                     vs.price AS store_price, vs.available \
              FROM variants v JOIN items i ON i.id = v.item_id \
              LEFT JOIN variant_stores vs ON vs.variant_id = v.id AND vs.store_id = ? \
-             WHERE v.id = ? AND i.business_id = ? AND i.deleted = 0",
+             WHERE v.id = ? AND i.business_id = ? AND (i.deleted = 0 OR ?)",
         )
         .bind(input.store_id)
         .bind(li.variant_id)
         .bind(business_id)
+        .bind(sync)
         .fetch_optional(&mut *conn)
         .await?;
         let Some(v) = v else { return reject(t("An item on the ticket no longer exists.")) };
-        if v.available == Some(false) {
+        if v.available == Some(false) && !sync {
             return reject(tf("{} isn't sold in this store.", &[&v.item_name]));
         }
-        let unit = match v.store_price.or(v.price) {
+        // an offline sale keeps the price the customer actually paid
+        let synced_price = if sync { li.price.filter(|p| *p >= 0) } else { None };
+        let unit = match synced_price.or(v.store_price).or(v.price) {
             Some(p) => p,
             None => match li.price {
                 Some(p) if p >= 0 => p,
@@ -432,7 +470,7 @@ pub async fn record_sale(
 
     // ---- payments, with cash rounding ----
     // (payment type id, name, method, amount, rounding step)
-    let mut pays: Vec<(i64, String, String, i64, i64)> = Vec::new();
+    let mut pays: Vec<(i64, String, String, i64, i64, String)> = Vec::new();
     let mut tendered = 0i64;
     for p in &input.payments {
         if p.amount < 0 {
@@ -447,7 +485,7 @@ pub async fn record_sale(
         let Some((name, method, step)) = pt else { return reject(t("Unknown payment type.")) };
         tendered += p.amount;
         let step = if method == "cash" { step.max(0) } else { 0 };
-        pays.push((p.payment_type_id, name, method, p.amount, step));
+        pays.push((p.payment_type_id, name, method, p.amount, step, p.reference.trim().chars().take(60).collect()));
     }
     let due = total + tip;
     // Cash rounding applies to what is left for the rounding cash payment after the other payments.
@@ -460,11 +498,11 @@ pub async fn record_sale(
         None => 0,
     };
     let collect = due + rounding;
-    if tendered < collect {
+    if tendered < collect && !sync {
         return reject(tf("Payment is short by {}.", &[&money::fmt_amount(collect - tendered, decimals as u32)]));
     }
     let non_cash: i64 = pays.iter().filter(|p| p.2 != "cash").map(|p| p.3).sum();
-    if non_cash > due {
+    if non_cash > due && !sync {
         return reject(t("Only cash payments can be more than the amount due."));
     }
     // record applied amounts so payments add up to what is collected; change comes out of cash
@@ -479,19 +517,26 @@ pub async fn record_sale(
             change -= take;
         }
     }
-    let change = tendered - collect;
+    let change = (tendered - collect).max(0);
 
     // ---- persist ----
-    let now = timeutil::now();
+    let now = match (sync, input.created_at) {
+        // offline time, never in the future and at most 30 days back
+        (true, Some(at)) => at.clamp(timeutil::now() - 30 * 86400, timeutil::now()),
+        _ => timeutil::now(),
+    };
     let seq: i64 = sqlx::query_scalar("UPDATE businesses SET next_receipt_no = next_receipt_no + 1 WHERE id = ? RETURNING next_receipt_no - 1")
         .bind(business_id)
         .fetch_one(&mut *conn)
         .await?;
-    let number = format!("{}-{}", input.device_id.unwrap_or(0), 1000 + seq);
+    let number = match input.number.as_deref().map(str::trim).filter(|n| sync && !n.is_empty() && n.len() <= 40) {
+        Some(n) => n.to_string(),
+        None => format!("{}-{}", input.device_id.unwrap_or(0), 1000 + seq),
+    };
     let rid: i64 = sqlx::query_scalar(
         "INSERT INTO receipts (business_id, number, kind, store_id, device_id, employee_id, customer_id, dining_option_id, \
          shift_id, created_at, gross, discount, net, tax_added, tax_included, total, cost, points_earned, points_redeemed, note, \
-         tip, rounding) VALUES (?,?,'sale',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+         tip, rounding, client_uuid, offline) VALUES (?,?,'sale',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(business_id)
     .bind(&number)
@@ -514,6 +559,8 @@ pub async fn record_sale(
     .bind(input.note.trim())
     .bind(tip)
     .bind(rounding)
+    .bind(if sync { input.client_uuid.as_deref() } else { None })
+    .bind(sync)
     .fetch_one(&mut *conn)
     .await?;
     for l in &lines {
@@ -586,14 +633,15 @@ pub async fn record_sale(
             .execute(&mut *conn)
             .await?;
     }
-    for (ptid, name, method, amt, _) in &pays {
+    for (ptid, name, method, amt, _, reference) in &pays {
         if *amt > 0 || collect == 0 {
-            sqlx::query("INSERT INTO receipt_payments (receipt_id, payment_type_id, name, method, amount) VALUES (?,?,?,?,?)")
+            sqlx::query("INSERT INTO receipt_payments (receipt_id, payment_type_id, name, method, amount, reference) VALUES (?,?,?,?,?,?)")
                 .bind(rid)
                 .bind(ptid)
                 .bind(name)
                 .bind(method)
                 .bind(amt)
+                .bind(reference)
                 .execute(&mut *conn)
                 .await?;
         }
@@ -1065,4 +1113,5 @@ pub const MS: crate::i18n::Dict = &[
     ("Unknown store.", "Kedai tidak dikenali."),
     ("{} isn't sold in this store.", "{} tidak dijual di kedai ini."),
     ("Loyalty points", "Mata ganjaran"),
+    ("An offline sale is missing its id.", "Jualan luar talian tiada id."),
 ];

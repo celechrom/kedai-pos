@@ -14,7 +14,7 @@ pub type Dict = &'static [(&'static str, &'static str)];
 
 pub const LANGUAGES: &[(&str, &str)] = &[("en", "English"), ("ms", "Bahasa Melayu")];
 
-fn tables() -> [Dict; 14] {
+fn tables() -> [Dict; 16] {
     [
         crate::ui::MS,
         crate::auth::MS,
@@ -29,6 +29,8 @@ fn tables() -> [Dict; 14] {
         crate::routes::pos::MS,
         crate::routes::pos::MS_CLIENT,
         crate::sales::MS,
+        crate::einvoice::MS,
+        crate::routes::einvoice::MS,
         COMMON,
     ]
 }

@@ -1418,6 +1418,9 @@ async fn receipt_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64
             (kind_badge(&ctx, &h.kind))
             @if h.cancelled { span.badge.danger { (ctx.t("Cancelled")) } }
             span.spacer {}
+            @if !h.cancelled && h.kind == "sale" && ctx.can("reports") {
+                a.btn href=(format!("/einvoice/receipts/{}", h.id)) { (ctx.t("E-invoice")) }
+            }
             @if !h.cancelled && ctx.can("receipts_cancel") {
                 (ui::post_button(&format!("/reports/receipts/{}/cancel", h.id), ctx.t("Cancel receipt"), "danger",
                     Some(ctx.t("Cancel this receipt? Reports will ignore it, and stock and the customer's points and spend are put back."))))

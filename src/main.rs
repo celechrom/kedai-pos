@@ -1,5 +1,7 @@
 mod auth;
+mod backup;
 mod db;
+mod einvoice;
 mod error;
 mod i18n;
 mod money;
@@ -31,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
     .parse()?;
 
     let db = db::connect(&db_url).await?;
+    backup::start_daily(db.clone(), &db_url);
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?;
     let st = state::AppState { db, http };
 

@@ -7,12 +7,27 @@ services:
     runtime: docker
     region: singapore
     plan: starter
-    healthCheckPath: /login
+    healthCheckPath: /health
     envVars:
       - key: KEDAI_DB
         value: sqlite:///data/kedai.db
       - key: RUST_LOG
         value: kedai=info
+      # set these in the Render dashboard (they are never stored in the repository)
+      - key: PUBLIC_URL
+        sync: false
+      - key: MYINVOIS_CLIENT_ID
+        sync: false
+      - key: MYINVOIS_CLIENT_SECRET
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
     disk:
       name: sini-mart-data
       mountPath: /data

@@ -15,6 +15,7 @@ use crate::{auth::Ctx, i18n, state::AppState, timeutil};
 
 pub mod api;
 pub mod customers;
+pub mod einvoice;
 pub mod employees;
 pub mod integrations;
 pub mod inventory;
@@ -26,6 +27,7 @@ pub mod settings;
 pub fn router(st: AppState) -> Router {
     Router::new()
         .route("/", get(home))
+        .route("/health", get(health))
         .merge(crate::auth::router())
         .merge(settings::router())
         .merge(items::router())
@@ -36,6 +38,7 @@ pub fn router(st: AppState) -> Router {
         .merge(integrations::router())
         .merge(pos::router())
         .merge(api::router())
+        .merge(einvoice::router())
         .nest_service("/static", ServeDir::new(concat!(env!("CARGO_MANIFEST_DIR"), "/static")))
         .layer(middleware::from_fn_with_state(st.clone(), language))
         .with_state(st)
@@ -66,6 +69,14 @@ async fn language(State(st): State<AppState>, jar: CookieJar, req: Request, next
         if prefers_ms { "ms".into() } else { "en".into() }
     });
     i18n::LANG.scope(lang, next.run(req)).await
+}
+
+/// For the host's health checks: 200 when the database answers.
+async fn health(State(st): State<AppState>) -> Response {
+    match sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&st.db).await {
+        Ok(_) => axum::Json(serde_json::json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })).into_response(),
+        Err(_) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({ "status": "database unavailable" }))).into_response(),
+    }
 }
 
 /// Land on the first section the signed-in user can use.
