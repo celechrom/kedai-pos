@@ -1,0 +1,15 @@
+# One-click deploy on Render (Dashboard → New → Blueprint → pick this repository).
+# SQLite lives on a persistent disk at /data, which needs a paid instance type.
+services:
+  - type: web
+    name: kedai
+    runtime: docker
+    plan: starter
+    healthCheckPath: /login
+    envVars:
+      - key: KEDAI_DB
+        value: sqlite:///data/kedai.db
+    disk:
+      name: kedai-data
+      mountPath: /data
+      sizeGB: 1
