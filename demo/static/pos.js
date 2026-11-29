@@ -49,20 +49,204 @@
   }
   function roundCash(a, step) { if (step <= 1) return a; var r = ((a % step) + step) % step; return r * 2 >= step ? a - r + step : a - r; }
   function qtyText(q) { return String(Math.round(q * 1000) / 1000); }
+  var online = true;
+  function offlineError() { var e = new Error(T('No internet connection.')); e.offline = true; setOnline(false); return e; }
   function api(method, url, body) {
+    if (navigator.onLine === false) return Promise.reject(offlineError());
     return fetch(url, {
       method: method, credentials: 'same-origin',
       headers: body ? { 'Content-Type': 'application/json' } : {},
       body: body ? JSON.stringify(body) : undefined
     }).then(function (r) {
+      setOnline(true);
       if (r.redirected && r.url.indexOf('/login') >= 0) { location.href = '/login'; throw new Error(T('Signed out')); }
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) throw new Error(j.error || TF('Request failed ({})', r.status));
         return j;
       });
-    });
+    }, function () { throw offlineError(); });
   }
   function withPin(o) { if (S.pin) o.pin = S.pin; o.device_id = CFG.device; return o; }
+
+  // ---------- offline: same sale rules as the server, a queue on this device, and sync ----------
+  var QKEY = 'sm-queue-' + CFG.device, NKEY = 'sm-offline-no-' + CFG.device;
+  function queue() { try { return JSON.parse(localStorage.getItem(QKEY) || '[]'); } catch (e) { return []; } }
+  function saveQueue(q) { try { localStorage.setItem(QKEY, JSON.stringify(q)); } catch (e) { fail(new Error(T('This device is out of storage for offline sales.'))); } renderNet(); }
+  function setOnline(v) { if (online !== v) { online = v; renderNet(); if (v) setTimeout(syncNow, 300); } }
+  function renderNet() {
+    var el = $('pos-net'); if (!el) return;
+    var q = queue(), bad = q.filter(function (e) { return e.error; }).length, waiting = q.length - bad;
+    var parts = [];
+    if (!online) parts.push(T('Offline'));
+    if (waiting) parts.push(TF('{} to send', waiting));
+    if (bad) parts.push(TF('{} need attention', bad));
+    el.textContent = parts.join(' · ');
+    el.className = parts.length ? 'badge ' + (!online || bad ? 'danger' : 'warn') : '';
+    el.style.cursor = q.length ? 'pointer' : '';
+  }
+  var syncing = false;
+  function syncNow() {
+    var q = queue().filter(function (e) { return !e.error; });
+    if (syncing || !q.length || navigator.onLine === false) return Promise.resolve();
+    syncing = true;
+    var batch = q.slice(0, 20);
+    return fetch('/pos/sync', {
+      method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: CFG.device, sales: batch.map(function (e) { return { pin: e.pin, ticket_id: e.ticket_id, sale: e.sale }; }) })
+    }).then(function (r) {
+      setOnline(true);
+      if (r.redirected || r.status === 401 || r.status === 403) throw new Error(T('Sign in again to send offline sales.'));
+      if (!r.ok) throw new Error(TF('Request failed ({})', r.status));
+      return r.json();
+    }, function () { setOnline(false); throw null; }).then(function (res) {
+      var cur = queue(), sent = 0;
+      (res.results || []).forEach(function (x) {
+        cur.forEach(function (e) { if (e.sale.client_uuid === x.client_uuid) { if (x.ok) { e.done = true; sent++; } else e.error = x.error; } });
+      });
+      saveQueue(cur.filter(function (e) { return !e.done; }));
+      if (sent) flash(TF('{} offline sales sent.', sent));
+    }).catch(function (e) { if (e) flash(e.message); }).then(function () {
+      syncing = false;
+      if (online && queue().some(function (e) { return !e.error; })) setTimeout(syncNow, 1000);
+    });
+  }
+  function variantOf(id) {
+    for (var i = 0; i < D.items.length; i++) for (var j = 0; j < D.items[i].variants.length; j++)
+      if (D.items[i].variants[j].id === id) return { it: D.items[i], v: D.items[i].variants[j] };
+    return null;
+  }
+  function optionOf(id) {
+    for (var i = 0; i < D.modifiers.length; i++) for (var j = 0; j < D.modifiers[i].options.length; j++)
+      if (D.modifiers[i].options[j].id === id) return D.modifiers[i].options[j];
+    return null;
+  }
+  function spread(total, w) {
+    var sum = w.reduce(function (a, b) { return a + b; }, 0);
+    if (sum <= 0 || !total) return w.map(function () { return 0; });
+    var out = [], rem = [], used = 0;
+    w.forEach(function (x, i) { var e = total * x / sum, f = Math.floor(e); out.push(f); used += f; rem.push([i, e - f]); });
+    rem.sort(function (a, b) { return b[1] - a[1]; });
+    for (var k = 0, left = total - used; k < rem.length && left > 0; k++, left--) out[rem[k][0]]++;
+    return out;
+  }
+  // Mirrors src/sales.rs: discounts spread by price, included taxes carved out, added taxes on top.
+  function localQuote(sale) {
+    if (!sale.lines.length) throw new Error(T('The sale is empty.'));
+    var lines = sale.lines.map(function (li) {
+      var f = variantOf(li.variant_id);
+      if (!f) throw new Error(T('An item on this sale is no longer on this till.'));
+      var unit = f.v.price !== null ? f.v.price : li.price;
+      if (unit === null || unit === undefined) throw new Error(TF('Enter a price for {}.', f.it.name));
+      var mods = (li.modifier_option_ids || []).map(optionOf).filter(Boolean);
+      var modUnit = mods.reduce(function (a, o) { return a + o.price; }, 0);
+      var taxes = ((D.taxes || {})[String(f.it.id)] || []).filter(function (t) {
+        return !(D.tax_exempt || []).some(function (x) { return x[0] === t.id && x[1] === sale.dining_option_id; });
+      });
+      return { it: f.it, v: f.v, qty: li.quantity, unit: unit, gross: Math.round((unit + modUnit) * li.quantity), taxes: taxes, mods: mods, note: li.note || '' };
+    });
+    var gross = lines.reduce(function (a, l) { return a + l.gross; }, 0), remaining = gross;
+    (sale.discount_ids || []).forEach(function (id) {
+      var d = D.discounts.filter(function (x) { return x.id === id; })[0]; if (!d) return;
+      var amt = d.kind === 'percent' ? Math.round(remaining * Math.min(100, d.value) / 100) : Math.min(Math.round(d.value), remaining);
+      if (amt > 0) remaining -= amt;
+    });
+    var redeemed = 0;
+    if (sale.redeem_points > 0 && S.customer) { redeemed = Math.min(sale.redeem_points, S.customer.points, remaining); remaining -= redeemed; }
+    var discount = gross - remaining, shares = spread(discount, lines.map(function (l) { return l.gross; }));
+    var taxAdded = 0, taxIncl = 0;
+    lines.forEach(function (l, i) {
+      l.discount = shares[i]; l.net = l.gross - l.discount;
+      var inc = l.taxes.filter(function (t) { return t.included; }).reduce(function (a, t) { return a + t.rate / 100; }, 0), base = l.net / (1 + inc);
+      l.taxes.forEach(function (t) { var a = Math.round(base * t.rate / 100); if (t.included) taxIncl += a; else taxAdded += a; });
+    });
+    var net = lines.reduce(function (a, l) { return a + l.net; }, 0), total = net + taxAdded;
+    return { gross: gross, discount: discount, net: net, tax_added: taxAdded, tax_included: taxIncl, total: total, tip: 0, due: total,
+             points_earned: S.customer ? Math.max(0, Math.round(total * D.business.loyalty_percent / 100)) : 0, points_redeemed: redeemed, lines: lines, offline: true };
+  }
+  function stamp(d) {
+    var p = function (n) { return String(n).padStart(2, '0'); };
+    return p(d.getDate()) + '/' + p(d.getMonth() + 1) + '/' + d.getFullYear() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  // Records a sale on this device. The money is taken now; the server records it when the till is back online.
+  function offlineSale(payload, pays, tip) {
+    var c = localQuote(payload.sale);
+    var due = c.total + tip, rp = pays.filter(function (p) { return p.step > 0; })[0], rounding = 0;
+    if (rp) { var others = pays.filter(function (p) { return !p.step; }).reduce(function (a, p) { return a + p.amount; }, 0); var left = Math.max(0, due - others); rounding = roundCash(left, rp.step) - left; }
+    var collect = due + rounding, tendered = pays.reduce(function (a, p) { return a + p.amount; }, 0);
+    if (tendered < collect) throw new Error(TF('Payment is short by {}.', fmt(collect - tendered)));
+    var n = (parseInt(localStorage.getItem(NKEY) || '0', 10) || 0) + 1;
+    try { localStorage.setItem(NKEY, String(n)); } catch (e) {}
+    var number = CFG.device + '-OFF' + n;
+    var uuid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).slice(2));
+    var sale = JSON.parse(JSON.stringify(payload.sale));
+    sale.client_uuid = uuid; sale.created_at = Math.floor(Date.now() / 1000); sale.number = number;
+    sale.lines.forEach(function (l, i) { l.price = c.lines[i].unit; }); // keep the price the customer paid
+    var receipt = {
+      number: number, kind: 'sale', at: stamp(new Date()), gross: c.gross, discount: c.discount, tax_added: c.tax_added, tax_included: c.tax_included,
+      total: c.total, tip: tip, rounding: rounding, collected: collect, change: tendered - collect, points_earned: c.points_earned, points_redeemed: c.points_redeemed,
+      customer: S.customer ? S.customer.name : null, employee: S.cashier ? S.cashier.name : '', cancelled: false, offline: true,
+      lines: c.lines.map(function (l) { return { name: l.it.name, variant: l.v.label, quantity: l.qty, refunded: 0, unit_price: l.unit, net: l.net, modifiers: l.mods.map(function (m) { return m.name; }) }; }),
+      payments: pays.map(function (p) { return { name: p.name, amount: p.amount, reference: p.reference || '' }; })
+    };
+    var q = queue(); q.push({ pin: S.pin, ticket_id: payload.ticket_id || null, sale: sale, receipt: receipt }); saveQueue(q);
+    c.lines.forEach(function (l) { if (l.it.track_stock) l.v.in_stock = Math.round((l.v.in_stock - l.qty) * 1000) / 1000; });
+    return { number: number, total: c.total, tip: tip, rounding: rounding, due: collect, change: tendered - collect, points_earned: c.points_earned, offline: true, receipt: receipt };
+  }
+
+  // ---------- printing: thermal printer when connected, otherwise the browser's print dialog ----------
+  function shopInfo(einvoiceUrl) { var s = Object.assign({}, D.shop || {}); s.einvoice_url = einvoiceUrl || null; return s; }
+  function printer() { return window.SMPrint && window.SMPrint.connected() ? window.SMPrint : null; }
+  function printReceiptObj(rc, serverId) {
+    var pr = printer();
+    if (pr) return pr.printReceipt(rc, shopInfo(rc.einvoice_url), D.business.language).catch(fail);
+    if (serverId && online) { window.open('/pos/receipts/' + serverId + '/print', '_blank'); return Promise.resolve(); }
+    localPrintWindow(rc); return Promise.resolve();
+  }
+  function printSale(r) {
+    if (r.offline) return printReceiptObj(r.receipt, null);
+    return api('GET', '/pos/receipts/' + r.receipt_id).then(function (rc) { rc.change = r.change; return printReceiptObj(rc, r.receipt_id); }, fail);
+  }
+  function afterSale(r, pays) {
+    var pr = printer(); if (!pr) return;
+    var st = pr.settings(), cash = pays.some(function (p) { return p.method === 'cash'; });
+    (st.autoPrint ? printSale(r) : Promise.resolve()).then(function () { if (cash && st.openDrawerOnCash) return pr.openDrawer(); }).catch(fail);
+  }
+  function localPrintWindow(r) {
+    var w = window.open('', '_blank'); if (!w) return;
+    var esc = function (x) { return String(x == null ? '' : x).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
+    var line = function (a, b, bold) { return '<div style="display:flex;justify-content:space-between;gap:8px' + (bold ? ';font-weight:700' : '') + '"><span>' + esc(a) + '</span><span>' + esc(b) + '</span></div>'; };
+    var sh = D.shop || {};
+    var html = '<!doctype html><meta charset="utf-8"><title>' + esc(r.number) + '</title><body style="font:13px/1.4 ui-monospace,Menlo,monospace;max-width:300px;margin:12px auto;color:#000;background:#fff">' +
+      (sh.header ? '<p style="text-align:center">' + esc(sh.header) + '</p>' : '') +
+      '<p style="text-align:center"><b>' + esc(sh.name) + '</b><br>' + esc(sh.address) + '<br>' + esc(sh.phone) + '</p>' +
+      '<p style="text-align:center;font-weight:700">#' + esc(r.number) + (r.offline ? ' (' + esc(T('offline')) + ')' : '') + '</p><p>' + esc(r.at) + '<br>' + esc(T('Cashier')) + ': ' + esc(r.employee) +
+      (r.customer && sh.show_customer ? '<br>' + esc(T('Customer')) + ': ' + esc(r.customer) : '') + '</p><hr>';
+    r.lines.forEach(function (l) { html += line(l.name + (l.variant ? ' (' + l.variant + ')' : ''), fmt(l.net)) + '<div style="color:#444;padding-left:10px">' + esc(qtyText(l.quantity)) + ' × ' + esc(fmt(l.unit_price)) + '</div>'; });
+    html += '<hr>' + line(T('Subtotal'), fmt(r.gross));
+    if (r.discount) html += line(T('Discounts'), '-' + fmt(r.discount));
+    if (r.tax_added) html += line(T('Tax'), fmt(r.tax_added));
+    if (r.tax_included) html += line(T('Included tax'), fmt(r.tax_included));
+    html += line(T('Total'), fmt(r.total), true);
+    if (r.tip) html += line(T('Tip'), fmt(r.tip));
+    if (r.rounding) html += line(T('Rounding'), fmt(r.rounding));
+    r.payments.forEach(function (p) { html += line(p.name + (p.reference ? ' (' + p.reference + ')' : ''), fmt(p.amount)); });
+    if (r.change) html += line(T('Change'), fmt(r.change));
+    html += (sh.footer ? '<hr><p style="text-align:center">' + esc(sh.footer) + '</p>' : '') + '<script>setTimeout(function(){print()},200)<\/script></body>';
+    w.document.write(html); w.document.close();
+  }
+  function offlineDialog() {
+    var q = queue();
+    if (!q.length) return msg(T('Offline sales'), online ? T('All sales are sent.') : T('No internet connection.'));
+    var nodes = [h('p', { class: 'muted', text: T('These sales were taken without internet. They are kept on this device until the server records them.') })];
+    q.forEach(function (e, i) {
+      nodes.push(h('div', { class: 'row', style: 'display:flex;justify-content:space-between;gap:8px;align-items:center' },
+        h('span', { text: '#' + e.sale.number + ' · ' + e.receipt.at + ' · ' + fmt(e.receipt.collected) }),
+        h('span', { class: 'badge ' + (e.error ? 'danger' : 'warn'), text: e.error ? e.error : T('Waiting to send') }),
+        btn(T('Print'), 'small', function () { printReceiptObj(e.receipt, null); }),
+        e.error ? btn(T('Retry'), 'small', function () { var cur = queue(); delete cur[i].error; saveQueue(cur); close(); syncNow(); }) : null));
+    });
+    open(T('Offline sales'), nodes, [btn(T('Send now'), 'primary', function () { close(); syncNow(); })]);
+  }
 
   // ---------- dialog ----------
   function open(title, body, actions) {
@@ -257,7 +441,11 @@
       if (!S.lines.length) { S.quote = null; renderTotals(); return; }
       api('POST', '/pos/quote', withPin({ sale: saleBody() })).then(function (r) {
         if (seq === qSeq) { S.quote = r; renderTotals(); }
-      }).catch(function (e) { if (seq === qSeq) { S.quote = null; renderTotals(e.message); } });
+      }).catch(function (e) {
+        if (seq !== qSeq) return;
+        if (e.offline) { try { S.quote = localQuote(saleBody()); renderTotals(); } catch (x) { S.quote = null; renderTotals(x.message); } return; }
+        S.quote = null; renderTotals(e.message);
+      });
     }, 150);
   }
   function renderTotals(error) {
@@ -347,7 +535,11 @@
     var input = h('input', { type: 'search', placeholder: T('Name, phone, email or code') });
     var list = h('div', { style: 'display:grid;gap:6px' });
     var search = function () {
-      api('GET', '/pos/customers?q=' + encodeURIComponent(input.value)).then(function (rows) {
+      var local = function () {
+        var q = input.value.trim().toLowerCase();
+        return (D.customers || []).filter(function (c) { return !q || (c.name + ' ' + (c.phone || '') + ' ' + (c.email || '')).toLowerCase().indexOf(q) >= 0; }).slice(0, 20);
+      };
+      api('GET', '/pos/customers?q=' + encodeURIComponent(input.value)).catch(function (e) { if (e.offline) return local(); throw e; }).then(function (rows) {
         list.textContent = '';
         if (!rows.length) list.appendChild(h('p', { class: 'muted', text: T('No customers found.') }));
         rows.forEach(function (c) {
@@ -415,6 +607,8 @@
       return roundCash(left, rp.step) - left;
     };
     var amount = h('input', { inputmode: 'decimal' });
+    var ref = h('input', { placeholder: T('Approval code or reference (optional)'), maxlength: '60' });
+    var qrBox = h('div', { style: 'display:grid;gap:8px;justify-items:center' });
     var list = h('div', { style: 'display:grid;gap:4px' });
     var summary = h('div', { style: 'display:grid;gap:4px' });
     var status = h('p', { class: 'kpi', style: 'margin:0' });
@@ -435,7 +629,7 @@
       list.textContent = '';
       pays.forEach(function (p, i) {
         list.appendChild(h('div', { class: 'row', style: 'display:flex;justify-content:space-between;align-items:center' },
-          h('span', { text: p.name }), h('span', { class: 'num', text: fmt(p.amount) }),
+          h('span', { text: p.name + (p.reference ? ' (' + p.reference + ')' : '') }), h('span', { class: 'num', text: fmt(p.amount) }),
           btn('✕', 'small danger', function () { pays.splice(i, 1); refresh(); })));
       });
       var r = rounding(), collect = due() + r, left = collect - paid();
@@ -459,30 +653,50 @@
           var left = Math.max(0, due() - others - pays.filter(function (p) { return p.step; }).reduce(function (a, p) { return a + p.amount; }, 0));
           if (v === left) v = roundCash(left, step);
         }
-        pays.push({ payment_type_id: pt.id, amount: v, name: pt.name, step: step });
-        refresh();
+        var add = function () {
+          pays.push({ payment_type_id: pt.id, amount: v, name: pt.name, step: step, method: pt.method, reference: pt.method === 'cash' ? '' : ref.value.trim() });
+          ref.value = ''; qrBox.textContent = ''; refresh();
+        };
+        if (pt.qr) {
+          // show the shop's QR; the cashier confirms once the customer's payment shows up
+          qrBox.textContent = '';
+          qrBox.appendChild(h('img', { src: pt.qr, alt: pt.name, style: 'width:min(260px,70vw);height:auto;border-radius:10px;background:#fff;padding:8px' }));
+          qrBox.appendChild(h('p', { style: 'margin:0;text-align:center', text: TF('Ask the customer to scan and pay {}.', fmt(v)) }));
+          qrBox.appendChild(btn(T('Payment received'), 'primary', add));
+          return;
+        }
+        add();
       });
     }));
     function complete() {
       done.disabled = true;
       var body = saleBody();
       body.tip = tip;
-      body.payments = pays.map(function (p) { return { payment_type_id: p.payment_type_id, amount: p.amount }; });
+      body.payments = pays.map(function (p) { return { payment_type_id: p.payment_type_id, amount: p.amount, reference: p.reference || '' }; });
       var payload = { sale: body };
       if (S.ticket) payload.ticket_id = S.ticket.id;
-      api('POST', '/pos/sale', withPin(payload)).then(function (r) {
+      var finish = function (r) {
         resetTicket();
-        load();
+        if (!r.offline) load();
         open(T('Sale complete'), [
           h('div', { class: 'kpis' },
             h('div', { class: 'kpi' }, h('div', { class: 'label', text: T('Change') }), h('div', { class: 'value', text: fmt(r.change) })),
             h('div', { class: 'kpi' }, h('div', { class: 'label', text: T('Paid') }), h('div', { class: 'value', text: fmt(r.due) }))),
-          h('p', { class: 'muted', text: TF('Receipt #{}', r.number) + (r.points_earned ? ' · ' + TF('earned {} in points', fmt(r.points_earned)) : '') })
-        ], [btn(T('Print receipt'), '', function () { window.open('/pos/receipts/' + r.receipt_id + '/print', '_blank'); }),
+          h('p', { class: 'muted', text: TF('Receipt #{}', r.number) + (r.points_earned ? ' · ' + TF('earned {} in points', fmt(r.points_earned)) : '') }),
+          r.offline ? h('p', { class: 'notice', text: T('Saved on this device without internet. It will be sent automatically when the connection is back.') }) : null
+        ], [btn(T('Print receipt'), '', function () { printSale(r); }),
             btn(T('New sale'), 'primary', close)]);
-      }).catch(function (e) { done.disabled = false; status.textContent = e.message; });
+        afterSale(r, pays);
+      };
+      api('POST', '/pos/sale', withPin(payload)).then(finish).catch(function (e) {
+        if (e.offline) {
+          try { finish(offlineSale(payload, pays, tip)); } catch (x) { done.disabled = false; status.textContent = x.message; }
+          return;
+        }
+        done.disabled = false; status.textContent = e.message;
+      });
     }
-    open(TF('Charge {}', fmt(total)), [tipBox, summary, status, field(T('Amount'), amount), payBtns, list], [done]);
+    open(TF('Charge {}', fmt(total)), [tipBox, summary, status, field(T('Amount'), amount), ref, payBtns, qrBox, list], [done]);
     refresh();
   }
   function resetTicket() { S.lines = []; S.customer = null; S.discounts = []; S.redeem = 0; S.quote = null; S.ticket = null; renderTicket(); }
@@ -492,9 +706,19 @@
     var input = h('input', { type: 'search', placeholder: T('Receipt number') });
     var list = h('div', { style: 'display:grid;gap:6px' });
     var go = function () {
-      api('GET', '/pos/receipts?device=' + CFG.device + '&q=' + encodeURIComponent(input.value)).then(function (rows) {
+      var showQueued = function () {
+        queue().slice().reverse().forEach(function (e) {
+          list.appendChild(btn('#' + e.sale.number + ' · ' + e.receipt.at + ' · ' + fmt(e.receipt.collected) + ' · ' + (e.error ? T('Needs attention') : T('Waiting to send')), '', offlineDialog));
+        });
+      };
+      api('GET', '/pos/receipts?device=' + CFG.device + '&q=' + encodeURIComponent(input.value)).catch(function (e) {
+        if (e.offline) { list.textContent = ''; showQueued(); list.appendChild(h('p', { class: 'muted', text: T('Older receipts need an internet connection.') })); return null; }
+        throw e;
+      }).then(function (rows) {
+        if (!rows) return;
         list.textContent = '';
-        if (!rows.length) list.appendChild(h('p', { class: 'muted', text: T('No receipts.') }));
+        showQueued();
+        if (!rows.length && !queue().length) list.appendChild(h('p', { class: 'muted', text: T('No receipts.') }));
         rows.forEach(function (r) {
           list.appendChild(btn('#' + r.number + ' · ' + r.at + ' · ' + (r.kind === 'refund' ? T('Refund') + ' ' : '') + fmt(r.total) + (r.cancelled ? ' · ' + T('cancelled') : ''), '', function () { showReceipt(r.id); }));
         });
@@ -513,8 +737,8 @@
       nodes.push(row(T('Total'), fmt(r.total), 'grand'));
       if (r.tip) nodes.push(row(T('Tip'), fmt(r.tip)));
       if (r.rounding) nodes.push(row(T('Rounding'), fmt(r.rounding)));
-      r.payments.forEach(function (p) { nodes.push(row(p.name, fmt(p.amount), 'muted')); });
-      var actions = [btn(T('Print'), '', function () { window.open('/pos/receipts/' + r.id + '/print', '_blank'); })];
+      r.payments.forEach(function (p) { nodes.push(row(p.name + (p.reference ? ' (' + p.reference + ')' : ''), fmt(p.amount), 'muted')); });
+      var actions = [btn(T('Print'), '', function () { printReceiptObj(r, r.id); })];
       if (r.kind === 'sale' && !r.cancelled && r.lines.some(function (l) { return l.quantity - l.refunded > 0; })) actions.push(btn(T('Refund'), 'danger', function () { refundDialog(r); }));
       open((r.kind === 'refund' ? T('Refund') : T('Receipt')) + ' #' + r.number, nodes, actions);
     }).catch(fail);
@@ -666,5 +890,16 @@
   $('btn-shift').addEventListener('click', shiftDialog);
   $('btn-pin').addEventListener('click', switchCashier);
   $('btn-clock').addEventListener('click', clock);
-  load().then(refocus).catch(fail);
+  $('pos-net').addEventListener('click', offlineDialog);
+  if (window.SMPrint) {
+    var pb = btn(T('Printer'), 'small', function () { open(T('Printer'), [window.SMPrint.panel(D.business.language, shopInfo(null))]); });
+    pb.id = 'btn-printer';
+    $('btn-pin').parentNode.insertBefore(pb, $('btn-pin'));
+    window.SMPrint.reconnect().catch(function () {});
+  }
+  window.addEventListener('online', function () { setOnline(true); syncNow(); });
+  window.addEventListener('offline', function () { setOnline(false); });
+  setInterval(function () { if (queue().length) syncNow(); }, 20000);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/pos-sw.js', { scope: '/pos' }).catch(function () {});
+  load().then(function () { renderNet(); syncNow(); refocus(); }).catch(fail);
 })();

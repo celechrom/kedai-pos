@@ -208,6 +208,13 @@
       var q = (u.searchParams.get('q') || '').toLowerCase();
       return customers.filter(function (c) { return !q || (c.name + ' ' + (c.phone || '') + ' ' + (c.email || '')).toLowerCase().indexOf(q) >= 0; }).slice(0, 20);
     },
+    // offline sales made in the demo (with the device set to offline) "sync" here
+    'POST /pos/sync': function (b) {
+      return { results: (b.sales || []).map(function (x) {
+        receipts.unshift({ id: nextId++, number: x.sale.number, kind: 'sale', at: stamp(new Date(x.sale.created_at * 1000)), total: 0, customer: null, cancelled: false });
+        return { client_uuid: x.sale.client_uuid, ok: true, receipt_id: nextId - 1, number: x.sale.number };
+      }) };
+    },
     'POST /pos/customers': function (b) {
       if (!b.name || !b.name.trim()) fail(M("Enter the customer's name.", 'Masukkan nama pelanggan.'));
       var c = { id: nextId++, name: b.name.trim(), phone: b.phone || '', email: b.email || '', points: 0, visits: 0 };
