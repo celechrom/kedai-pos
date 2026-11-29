@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 
 use crate::{
     auth::Ctx,
+    i18n::trf,
     error::{bad, AppError, AppResult},
     money,
     state::AppState,
@@ -140,9 +141,9 @@ struct ListQ {
     notice: String,
 }
 
-fn list_notice(code: &str) -> Option<&'static str> {
+fn list_notice(ctx: &Ctx, code: &str) -> Option<&'static str> {
     match code {
-        "deleted" => Some("Customer deleted."),
+        "deleted" => Some(ctx.t("Customer deleted.")),
         _ => None,
     }
 }
@@ -164,32 +165,32 @@ async fn list(ctx: Ctx, State(st): State<AppState>, Query(q): Query<ListQ>) -> A
         (format!("/customers?search={}", ui::urlenc(search)), format!("/customers.csv?search={}", ui::urlenc(search)))
     };
     let body = html! {
-        @if let Some(m) = list_notice(&q.notice) { div.notice { (m) } }
+        @if let Some(m) = list_notice(&ctx, &q.notice) { div.notice { (m) } }
         div.toolbar {
             form.inline method="get" action="/customers" {
-                input type="search" name="search" value=(search) placeholder="Search name, email, phone or code";
+                input type="search" name="search" value=(search) placeholder=(ctx.t("Search name, email, phone or code"));
                 " "
-                button.btn type="submit" { "Search" }
-                @if !search.is_empty() { " " a.btn href="/customers" { "Clear" } }
+                button.btn type="submit" { (ctx.t("Search")) }
+                @if !search.is_empty() { " " a.btn href="/customers" { (ctx.t("Clear")) } }
             }
             span.spacer {}
-            a.btn href=(export) { "Export CSV" }
-            a.btn href="/customers/import" { "Import" }
-            a.btn.primary href="/customers/new" { "+ Add customer" }
+            a.btn href=(export) { (ctx.t("Export CSV")) }
+            a.btn href="/customers/import" { (ctx.t("Import")) }
+            a.btn.primary href="/customers/new" { (ctx.t("+ Add customer")) }
         }
         @if rows.is_empty() {
             @if total == 0 {
-                (ui::empty("No customers yet. Add them here or import a CSV file.", Some(("+ Add customer", "/customers/new"))))
+                (ui::empty(ctx.t("No customers yet. Add them here or import a CSV file."), Some((ctx.t("+ Add customer"), "/customers/new"))))
             } @else {
-                (ui::empty("No customers match your search.", None))
+                (ui::empty(ctx.t("No customers match your search."), None))
             }
         } @else {
             div.table-wrap {
                 table.data {
                     thead {
                         tr {
-                            th { "Customer" } th { "Contact" } th.num { "Points" } th.num { "Visits" }
-                            th.num { "Total spent" } th { "Last visit" }
+                            th { (ctx.t("Customer")) } th { (ctx.t("Contact")) } th.num { (ctx.t("Points")) } th.num { (ctx.t("Visits")) }
+                            th.num { (ctx.t("Total spent")) } th { (ctx.t("Last visit")) }
                         }
                     }
                     tbody {
@@ -212,11 +213,11 @@ async fn list(ctx: Ctx, State(st): State<AppState>, Query(q): Query<ListQ>) -> A
                     }
                 }
             }
-            p.muted { (total) " customers in total." }
+            p.muted { (ctx.tf("{} customers in total.", &[&total])) }
         }
         (ui::pager(&base, page, has_more))
     };
-    Ok(ui::page(&ctx, "Customer base", "/customers", body))
+    Ok(ui::page(&ctx, ctx.t("Customer base"), "/customers", body))
 }
 
 // ---------- create / edit ----------
@@ -251,32 +252,32 @@ impl CustomerForm {
     }
 }
 
-fn customer_form(c: Option<&Customer>) -> Markup {
+fn customer_form(ctx: &Ctx, c: Option<&Customer>) -> Markup {
     let action = c.map(|c| format!("/customers/{}/edit", c.id)).unwrap_or_else(|| "/customers/new".into());
     let cancel = c.map(|c| format!("/customers/{}", c.id)).unwrap_or_else(|| "/customers".into());
     let v = |g: fn(&Customer) -> &str| c.map(g).unwrap_or("").to_string();
     html! {
         form.stack method="post" action=(action) {
-            label.field { span { "Name" } input name="name" value=(v(|c| &c.name)) required maxlength="120" autofocus; }
+            label.field { span { (ctx.t("Name")) } input name="name" value=(v(|c| &c.name)) required maxlength="120" autofocus; }
             div.grid2 {
-                label.field { span { "Email" } input type="email" name="email" value=(v(|c| &c.email)); }
-                label.field { span { "Phone" } input type="tel" name="phone" value=(v(|c| &c.phone)); }
+                label.field { span { (ctx.t("Email")) } input type="email" name="email" value=(v(|c| &c.email)); }
+                label.field { span { (ctx.t("Phone")) } input type="tel" name="phone" value=(v(|c| &c.phone)); }
             }
-            label.field { span { "Address" } input name="address" value=(v(|c| &c.address)); }
+            label.field { span { (ctx.t("Address")) } input name="address" value=(v(|c| &c.address)); }
             div.grid3 {
-                label.field { span { "City" } input name="city" value=(v(|c| &c.city)); }
-                label.field { span { "Region" } input name="region" value=(v(|c| &c.region)); }
-                label.field { span { "Postcode" } input name="postcode" value=(v(|c| &c.postcode)); }
+                label.field { span { (ctx.t("City")) } input name="city" value=(v(|c| &c.city)); }
+                label.field { span { (ctx.t("Region")) } input name="region" value=(v(|c| &c.region)); }
+                label.field { span { (ctx.t("Postcode")) } input name="postcode" value=(v(|c| &c.postcode)); }
             }
             label.field {
-                span { "Customer code" }
+                span { (ctx.t("Customer code")) }
                 input name="code" value=(v(|c| &c.code)) maxlength="60";
-                small.muted { "Optional, for example a loyalty card number. Must be unique." }
+                small.muted { (ctx.t("Optional, for example a loyalty card number. Must be unique.")) }
             }
-            label.field { span { "Note" } textarea name="note" rows="3" { (v(|c| &c.note)) } }
+            label.field { span { (ctx.t("Note")) } textarea name="note" rows="3" { (v(|c| &c.note)) } }
             div.form-actions {
-                button.btn.primary type="submit" { "Save" }
-                a.btn href=(cancel) { "Cancel" }
+                button.btn.primary type="submit" { (ctx.t("Save")) }
+                a.btn href=(cancel) { (ctx.t("Cancel")) }
             }
         }
     }
@@ -284,10 +285,10 @@ fn customer_form(c: Option<&Customer>) -> Markup {
 
 async fn validate_customer(ctx: &Ctx, st: &AppState, id: Option<i64>, f: &CustomerForm) -> AppResult<()> {
     if f.name.is_empty() {
-        return Err(bad("Enter the customer's name."));
+        return Err(bad(ctx.t("Enter the customer's name.")));
     }
     if !f.email.is_empty() && !valid_email(&f.email) {
-        return Err(bad("Enter a valid email address, or leave the email blank."));
+        return Err(bad(ctx.t("Enter a valid email address, or leave the email blank.")));
     }
     if !f.code.is_empty() {
         let other: Option<String> = sqlx::query_scalar(
@@ -299,7 +300,7 @@ async fn validate_customer(ctx: &Ctx, st: &AppState, id: Option<i64>, f: &Custom
         .fetch_optional(&st.db)
         .await?;
         if let Some(name) = other {
-            return Err(bad(format!("The customer code {} is already used by {name}.", f.code)));
+            return Err(bad(ctx.tf("The customer code {} is already used by {}.", &[&f.code, &name])));
         }
     }
     Ok(())
@@ -307,7 +308,7 @@ async fn validate_customer(ctx: &Ctx, st: &AppState, id: Option<i64>, f: &Custom
 
 async fn new_form(ctx: Ctx) -> AppResult<Html<String>> {
     ctx.require(PERM)?;
-    Ok(ui::page(&ctx, "Add customer", "/customers", customer_form(None)))
+    Ok(ui::page(&ctx, ctx.t("Add customer"), "/customers", customer_form(&ctx, None)))
 }
 
 async fn create(ctx: Ctx, State(st): State<AppState>, Form(f): Form<CustomerForm>) -> AppResult<Response> {
@@ -338,7 +339,7 @@ async fn create(ctx: Ctx, State(st): State<AppState>, Form(f): Form<CustomerForm
 async fn edit_form(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Html<String>> {
     ctx.require(PERM)?;
     let c = load_customer(&st, ctx.business_id, id).await?;
-    Ok(ui::page(&ctx, &format!("Edit customer: {}", c.name), "/customers", customer_form(Some(&c))))
+    Ok(ui::page(&ctx, &ctx.tf("Edit customer: {}", &[&c.name]), "/customers", customer_form(&ctx, Some(&c))))
 }
 
 async fn update(
@@ -381,9 +382,9 @@ async fn delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> Ap
         .fetch_one(&st.db)
         .await?;
     if receipts > 0 {
-        return Err(bad(format!(
-            "{} has {receipts} receipt(s), so the customer can't be deleted: their sales history must be kept.",
-            c.name
+        return Err(bad(ctx.tf(
+            "{} has {} receipt(s), so the customer can't be deleted: their sales history must be kept.",
+            &[&c.name, &receipts],
         )));
     }
     sqlx::query("DELETE FROM customers WHERE id = ? AND business_id = ?")
@@ -402,11 +403,11 @@ struct NoticeQ {
     notice: String,
 }
 
-fn detail_notice(code: &str) -> Option<&'static str> {
+fn detail_notice(ctx: &Ctx, code: &str) -> Option<&'static str> {
     match code {
-        "created" => Some("Customer added."),
-        "saved" => Some("Changes saved."),
-        "points" => Some("Points balance updated."),
+        "created" => Some(ctx.t("Customer added.")),
+        "saved" => Some(ctx.t("Changes saved.")),
+        "points" => Some(ctx.t("Points balance updated.")),
         _ => None,
     }
 }
@@ -455,61 +456,60 @@ async fn detail(
         [c.address.as_str(), c.city.as_str(), c.region.as_str(), c.postcode.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
 
     let body = html! {
-        @if let Some(m) = detail_notice(&n.notice) { div.notice { (m) } }
+        @if let Some(m) = detail_notice(&ctx, &n.notice) { div.notice { (m) } }
         div.toolbar {
-            a.btn href="/customers" { "← Customer base" }
+            a.btn href="/customers" { "← " (ctx.t("Customer base")) }
             span.spacer {}
-            a.btn href=(format!("/customers/{}/edit", c.id)) { "Edit" }
-            (ui::post_button(&format!("/customers/{}/delete", c.id), "Delete", "danger",
-                Some("Delete this customer? Customers with receipts can't be deleted.")))
+            a.btn href=(format!("/customers/{}/edit", c.id)) { (ctx.t("Edit")) }
+            (ui::post_button(&format!("/customers/{}/delete", c.id), ctx.t("Delete"), "danger",
+                Some(ctx.t("Delete this customer? Customers with receipts can't be deleted."))))
         }
         div.kpis {
-            div.kpi { div.label { "Points balance" } div.value { (ctx.money(c.points)) } }
-            div.kpi { div.label { "Visits" } div.value { (c.visits) } }
-            div.kpi { div.label { "Total spent" } div.value { (ctx.money(c.total_spent)) } }
-            div.kpi { div.label { "First visit" } div.value { (opt_date(c.first_visit)) } }
-            div.kpi { div.label { "Last visit" } div.value { (opt_date(c.last_visit)) } }
+            div.kpi { div.label { (ctx.t("Points balance")) } div.value { (ctx.money(c.points)) } }
+            div.kpi { div.label { (ctx.t("Visits")) } div.value { (c.visits) } }
+            div.kpi { div.label { (ctx.t("Total spent")) } div.value { (ctx.money(c.total_spent)) } }
+            div.kpi { div.label { (ctx.t("First visit")) } div.value { (opt_date(c.first_visit)) } }
+            div.kpi { div.label { (ctx.t("Last visit")) } div.value { (opt_date(c.last_visit)) } }
         }
         div.grid2 {
             div.card {
-                h2 { "Contact" }
+                h2 { (ctx.t("Contact")) }
                 table.data {
                     tbody {
-                        tr { th { "Email" } td { @if c.email.is_empty() { span.muted { "—" } } @else { a href=(format!("mailto:{}", c.email)) { (c.email) } } } }
-                        tr { th { "Phone" } td { @if c.phone.is_empty() { span.muted { "—" } } @else { (c.phone) } } }
-                        tr { th { "Address" } td { @if address.is_empty() { span.muted { "—" } } @else { (address.join(", ")) } } }
-                        tr { th { "Customer code" } td { @if c.code.is_empty() { span.muted { "—" } } @else { (c.code) } } }
-                        tr { th { "Customer since" } td { (ctx.date(c.created_at)) } }
+                        tr { th { (ctx.t("Email")) } td { @if c.email.is_empty() { span.muted { "—" } } @else { a href=(format!("mailto:{}", c.email)) { (c.email) } } } }
+                        tr { th { (ctx.t("Phone")) } td { @if c.phone.is_empty() { span.muted { "—" } } @else { (c.phone) } } }
+                        tr { th { (ctx.t("Address")) } td { @if address.is_empty() { span.muted { "—" } } @else { (address.join(", ")) } } }
+                        tr { th { (ctx.t("Customer code")) } td { @if c.code.is_empty() { span.muted { "—" } } @else { (c.code) } } }
+                        tr { th { (ctx.t("Customer since")) } td { (ctx.date(c.created_at)) } }
                     }
                 }
-                @if !c.note.is_empty() { p { strong { "Note: " } (c.note) } }
+                @if !c.note.is_empty() { p { strong { (ctx.t("Note")) ": " } (c.note) } }
             }
             div.card {
-                h2 { "Adjust points" }
+                h2 { (ctx.t("Adjust points")) }
                 p.muted {
-                    "Points are worth their face value: one point is " (ctx.money(1)) ". "
-                    "Enter the new balance as an amount."
+                    (ctx.tf("Points are worth their face value: one point is {}. Enter the new balance as an amount.", &[&ctx.money(1)]))
                 }
                 form.stack method="post" action=(format!("/customers/{}/points", c.id)) {
                     label.field {
-                        span { "New points balance" }
+                        span { (ctx.t("New points balance")) }
                         input name="points" value=(ctx.amount(c.points)) inputmode="decimal" required;
                     }
-                    div.form-actions { button.btn.primary type="submit" { "Set balance" } }
+                    div.form-actions { button.btn.primary type="submit" { (ctx.t("Set balance")) } }
                 }
             }
         }
         div.card {
-            h2 { "Recent receipts" }
+            h2 { (ctx.t("Recent receipts")) }
             @if receipts.is_empty() {
-                p.muted { "No receipts for this customer yet." }
+                p.muted { (ctx.t("No receipts for this customer yet.")) }
             } @else {
                 div.table-wrap {
                     table.data {
                         thead {
                             tr {
-                                th { "Receipt" } th { "Date" } th { "Store" } th { "Type" } th.num { "Total" }
-                                th.num { "Points earned" } th.num { "Points redeemed" }
+                                th { (ctx.t("Receipt")) } th { (ctx.t("Date")) } th { (ctx.t("Store")) } th { (ctx.t("Type")) } th.num { (ctx.t("Total")) }
+                                th.num { (ctx.t("Points earned")) } th.num { (ctx.t("Points redeemed")) }
                             }
                         }
                         tbody {
@@ -519,8 +519,8 @@ async fn detail(
                                     td { (ctx.dt(r.created_at)) }
                                     td { (r.store_name) }
                                     td {
-                                        @if r.kind == "refund" { span.badge.warn { "Refund" } } @else { span.badge { "Sale" } }
-                                        @if r.cancelled { " " span.badge.danger { "Cancelled" } }
+                                        @if r.kind == "refund" { span.badge.warn { (ctx.t("Refund")) } } @else { span.badge { (ctx.t("Sale")) } }
+                                        @if r.cancelled { " " span.badge.danger { (ctx.t("Cancelled")) } }
                                     }
                                     td.num { (ctx.money(r.total)) }
                                     td.num { (ctx.money(r.points_earned)) }
@@ -531,7 +531,7 @@ async fn detail(
                     }
                 }
                 @if receipt_count > receipts.len() as i64 {
-                    p.muted { "Showing the latest " (receipts.len()) " of " (receipt_count) " receipts." }
+                    p.muted { (ctx.tf("Showing the latest {} of {} receipts.", &[&receipts.len(), &receipt_count])) }
                 }
             }
         }
@@ -555,9 +555,9 @@ async fn set_points(
     let c = load_customer(&st, ctx.business_id, id).await?;
     let points = ctx
         .parse_money(&f.points)
-        .ok_or_else(|| bad("Enter the new points balance as an amount, for example 12.50."))?;
+        .ok_or_else(|| bad(ctx.t("Enter the new points balance as an amount, for example 12.50.")))?;
     if points < 0 {
-        return Err(bad("The points balance can't be negative."));
+        return Err(bad(ctx.t("The points balance can't be negative.")));
     }
     sqlx::query("UPDATE customers SET points = ? WHERE id = ? AND business_id = ?")
         .bind(points)
@@ -701,18 +701,19 @@ struct ImportParse {
 /// postcode` are optional; other columns (e.g. `visits` from an export) are ignored. Points are money
 /// amounts in the business currency. Blank lines are ignored. Rows that can't be imported are reported in
 /// `skipped`. Err when the text as a whole can't be used.
-fn parse_import(text: &str, decimals: u32) -> Result<ImportParse, String> {
-    let records = csv_records(text).map_err(|l| format!("Line {l} opens a quoted value that is never closed."))?;
+fn parse_import(text: &str, decimals: u32, lang: &str) -> Result<ImportParse, String> {
+    let records = csv_records(text).map_err(|l| trf(lang, "Line {} opens a quoted value that is never closed.", &[&l]))?;
     let mut records = records.into_iter().filter(|r| r.fields.iter().any(|f| !f.trim().is_empty()));
     let header = records
         .next()
-        .ok_or_else(|| format!("The CSV is empty. Paste the header line ({IMPORT_HEADER}) and at least one customer."))?;
+        .ok_or_else(|| trf(lang, "The CSV is empty. Paste the header line ({}) and at least one customer.", &[&IMPORT_HEADER]))?;
     let cols: Vec<String> = header.fields.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
     let col = |name: &str| cols.iter().position(|c| c == name);
     let Some(name_i) = col("name") else {
-        return Err(format!(
-            "Line {}: the first line must be the header naming the columns, for example {IMPORT_HEADER}.",
-            header.line
+        return Err(trf(
+            lang,
+            "Line {}: the first line must be the header naming the columns, for example {}.",
+            &[&header.line, &IMPORT_HEADER],
         ));
     };
     let (email_i, phone_i, code_i, note_i, points_i) = (col("email"), col("phone"), col("code"), col("note"), col("points"));
@@ -725,22 +726,22 @@ fn parse_import(text: &str, decimals: u32) -> Result<ImportParse, String> {
         let line = r.line;
         let mut skip = |reason: String| out.skipped.push((line, reason));
         if r.fields.len() > cols.len() {
-            skip(format!(
+            skip(trf(
+                lang,
                 "it has {} values but the header has {} columns (put quotes around values that contain commas)",
-                r.fields.len(),
-                cols.len()
+                &[&r.fields.len(), &cols.len()],
             ));
             continue;
         }
         let get = |i: Option<usize>| i.and_then(|i| r.fields.get(i)).map(|s| s.trim().to_string()).unwrap_or_default();
         let name = get(Some(name_i));
         if name.is_empty() {
-            skip("the name is missing".into());
+            skip(trf(lang, "the name is missing", &[]));
             continue;
         }
         let email = get(email_i);
         if !email.is_empty() && !valid_email(&email) {
-            skip(format!("\"{email}\" is not a valid email address"));
+            skip(trf(lang, "\"{}\" is not a valid email address", &[&email]));
             continue;
         }
         let points_s = get(points_i);
@@ -750,11 +751,11 @@ fn parse_import(text: &str, decimals: u32) -> Result<ImportParse, String> {
             match money::parse_money(&points_s, decimals) {
                 Some(p) if p >= 0 => p,
                 Some(_) => {
-                    skip("points can't be negative".into());
+                    skip(trf(lang, "points can't be negative", &[]));
                     continue;
                 }
                 None => {
-                    skip(format!("points \"{points_s}\" is not an amount"));
+                    skip(trf(lang, "points \"{}\" is not an amount", &[&points_s]));
                     continue;
                 }
             }
@@ -762,13 +763,13 @@ fn parse_import(text: &str, decimals: u32) -> Result<ImportParse, String> {
         let code = get(code_i);
         if !code.is_empty() {
             if let Some(prev) = seen_codes.get(&code.to_lowercase()) {
-                skip(format!("customer code \"{code}\" is already used on line {prev}"));
+                skip(trf(lang, "customer code \"{}\" is already used on line {}", &[&code, prev]));
                 continue;
             }
         }
         if !email.is_empty() {
             if let Some(prev) = seen_emails.get(&email.to_lowercase()) {
-                skip(format!("email {email} is already used on line {prev}"));
+                skip(trf(lang, "email {} is already used on line {}", &[&email, prev]));
                 continue;
             }
         }
@@ -792,7 +793,7 @@ fn parse_import(text: &str, decimals: u32) -> Result<ImportParse, String> {
             postcode: get(postcode_i),
         });
         if out.rows.len() > MAX_IMPORT_ROWS {
-            return Err(format!("Import at most {MAX_IMPORT_ROWS} customers at a time."));
+            return Err(trf(lang, "Import at most {} customers at a time.", &[&MAX_IMPORT_ROWS]));
         }
     }
     Ok(out)
@@ -818,28 +819,28 @@ fn import_form(ctx: &Ctx, err: Option<&str>, text: &str) -> Markup {
         @if let Some(e) = err { p.alert { (e) } }
         div.card {
             p {
-                "Paste CSV text below, or choose a .csv file to load it into the box. The first line must be the header:"
+                (ctx.t("Paste CSV text below, or choose a .csv file to load it into the box. The first line must be the header:"))
             }
             pre { code { (IMPORT_HEADER) } }
             ul.muted {
-                li { "Only " strong { "name" } " is required; the other columns can be left empty or left out." }
-                li { "Points are amounts in your currency: 12.50 means " (ctx.money(1250)) " (1,250 points)." }
-                li { "Optional extra columns: address, city, region, postcode. Other columns are ignored, so a Kedai export can be imported back." }
-                li { "Rows whose email or customer code already belongs to a customer are skipped." }
+                li { (ctx.t("Only")) " " strong { "name" } " " (ctx.t("is required; the other columns can be left empty or left out.")) }
+                li { (ctx.tf("Points are amounts in your currency: 12.50 means {} (1,250 points).", &[&ctx.money(1250)])) }
+                li { (ctx.t("Optional extra columns: address, city, region, postcode. Other columns are ignored, so a Sini Mart export can be imported back.")) }
+                li { (ctx.t("Rows whose email or customer code already belongs to a customer are skipped.")) }
             }
         }
         form.stack method="post" action="/customers/import" {
             label.field {
-                span { "CSV file (optional)" }
+                span { (ctx.t("CSV file (optional)")) }
                 input type="file" id="csv-file" accept=".csv,text/csv,text/plain";
             }
             label.field {
-                span { "CSV text" }
+                span { (ctx.t("CSV text")) }
                 textarea name="csv" id="csv-text" rows="12" required spellcheck="false" { (text) }
             }
             div.form-actions {
-                button.btn.primary type="submit" { "Import" }
-                a.btn href="/customers" { "Cancel" }
+                button.btn.primary type="submit" { (ctx.t("Import")) }
+                a.btn href="/customers" { (ctx.t("Cancel")) }
             }
         }
         script { (PreEscaped(FILE_LOADER_JS)) }
@@ -849,7 +850,7 @@ fn import_form(ctx: &Ctx, err: Option<&str>, text: &str) -> Markup {
 async fn import_page(ctx: Ctx) -> AppResult<Html<String>> {
     ctx.require(PERM)?;
     let sample = format!("{IMPORT_HEADER}\n");
-    Ok(ui::page(&ctx, "Import customers", "/customers", import_form(&ctx, None, &sample)))
+    Ok(ui::page(&ctx, ctx.t("Import customers"), "/customers", import_form(&ctx, None, &sample)))
 }
 
 #[derive(Deserialize, Default)]
@@ -860,9 +861,9 @@ struct ImportForm {
 
 async fn import_submit(ctx: Ctx, State(st): State<AppState>, Form(f): Form<ImportForm>) -> AppResult<Html<String>> {
     ctx.require(PERM)?;
-    let parsed = match parse_import(&f.csv, ctx.decimals()) {
+    let parsed = match parse_import(&f.csv, ctx.decimals(), ctx.lang()) {
         Ok(p) => p,
-        Err(e) => return Ok(ui::page(&ctx, "Import customers", "/customers", import_form(&ctx, Some(&e), &f.csv))),
+        Err(e) => return Ok(ui::page(&ctx, ctx.t("Import customers"), "/customers", import_form(&ctx, Some(&e), &f.csv))),
     };
     let mut skipped = parsed.skipped;
 
@@ -877,9 +878,9 @@ async fn import_submit(ctx: Ctx, State(st): State<AppState>, Form(f): Form<Impor
     let mut to_insert = Vec::new();
     for r in parsed.rows {
         if !r.code.is_empty() && codes.contains(&r.code.to_lowercase()) {
-            skipped.push((r.line, format!("a customer with code \"{}\" already exists", r.code)));
+            skipped.push((r.line, ctx.tf("a customer with code \"{}\" already exists", &[&r.code])));
         } else if !r.email.is_empty() && emails.contains(&r.email.to_lowercase()) {
-            skipped.push((r.line, format!("a customer with email {} already exists", r.email)));
+            skipped.push((r.line, ctx.tf("a customer with email {} already exists", &[&r.email])));
         } else {
             to_insert.push(r);
         }
@@ -932,16 +933,16 @@ async fn import_submit(ctx: Ctx, State(st): State<AppState>, Form(f): Form<Impor
     let n = created.len();
     let body = html! {
         div.notice {
-            "Created " (n) @if n == 1 { " customer." } @else { " customers." }
+            @if n == 1 { (ctx.tf("Created {} customer.", &[&n])) } @else { (ctx.tf("Created {} customers.", &[&n])) }
             @if !skipped.is_empty() {
-                " " (skipped.len()) @if skipped.len() == 1 { " line was" } @else { " lines were" } " skipped."
+                " " @if skipped.len() == 1 { (ctx.tf("{} line was skipped.", &[&skipped.len()])) } @else { (ctx.tf("{} lines were skipped.", &[&skipped.len()])) }
             }
         }
         @if !skipped.is_empty() {
             div.card {
-                h2 { "Skipped lines" }
+                h2 { (ctx.t("Skipped lines")) }
                 table.data {
-                    thead { tr { th.num { "Line" } th { "Reason" } } }
+                    thead { tr { th.num { (ctx.t("Line")) } th { (ctx.t("Reason")) } } }
                     tbody {
                         @for (line, reason) in &skipped {
                             tr { td.num { (line) } td { (reason) } }
@@ -951,11 +952,11 @@ async fn import_submit(ctx: Ctx, State(st): State<AppState>, Form(f): Form<Impor
             }
         }
         div.form-actions {
-            a.btn.primary href="/customers" { "Go to customers" }
-            a.btn href="/customers/import" { "Import more" }
+            a.btn.primary href="/customers" { (ctx.t("Go to customers")) }
+            a.btn href="/customers/import" { (ctx.t("Import more")) }
         }
     };
-    Ok(ui::page(&ctx, "Import customers", "/customers", body))
+    Ok(ui::page(&ctx, ctx.t("Import customers"), "/customers", body))
 }
 
 #[cfg(test)]
@@ -998,7 +999,7 @@ mod tests {
                  \n\
                  Bo,,,,,\n\
                  \"Chan, Mei\",mei@example.com,,C2,\"note, with comma\",\"1,000\"\n";
-        let p = parse_import(t, 2).unwrap();
+        let p = parse_import(t, 2, "en").unwrap();
         assert!(p.skipped.is_empty(), "{:?}", p.skipped);
         assert_eq!(p.rows.len(), 3);
         assert_eq!(p.rows[0].line, 2);
@@ -1011,13 +1012,13 @@ mod tests {
         assert_eq!(p.rows[2].note, "note, with comma");
         assert_eq!(p.rows[2].points, 100_000);
         // Zero-decimal currency: points are whole units.
-        assert_eq!(parse_import("name,points\nA,150\n", 0).unwrap().rows[0].points, 150);
+        assert_eq!(parse_import("name,points\nA,150\n", 0, "en").unwrap().rows[0].points, 150);
     }
 
     #[test]
     fn import_header_by_name_and_extra_columns() {
         let t = "Points,NAME,visits,city\n5,Ana,3,Ipoh\n";
-        let p = parse_import(t, 2).unwrap();
+        let p = parse_import(t, 2, "en").unwrap();
         assert_eq!(p.rows.len(), 1);
         assert_eq!(p.rows[0].name, "Ana");
         assert_eq!(p.rows[0].points, 500);
@@ -1036,7 +1037,7 @@ mod tests {
                  Dup Code,,,k1,,\n\
                  Dup Mail,ONE@x.com,,,,\n\
                  Too,many,fields,a,b,c,d\n";
-        let p = parse_import(t, 2).unwrap();
+        let p = parse_import(t, 2, "en").unwrap();
         assert_eq!(p.rows.len(), 1);
         assert_eq!(p.rows[0].name, "Ok One");
         let lines: Vec<usize> = p.skipped.iter().map(|s| s.0).collect();
@@ -1052,10 +1053,93 @@ mod tests {
 
     #[test]
     fn import_rejects_missing_header_or_empty() {
-        assert!(parse_import("", 2).is_err());
-        assert!(parse_import("\n\n", 2).is_err());
-        let e = parse_import("Ana,ana@x.com\n", 2).unwrap_err();
+        assert!(parse_import("", 2, "en").is_err());
+        assert!(parse_import("\n\n", 2, "en").is_err());
+        let e = parse_import("Ana,ana@x.com\n", 2, "en").unwrap_err();
         assert!(e.contains("header"), "{e}");
-        assert!(parse_import("name\n\"Ana\n", 2).unwrap_err().contains("never closed"));
+        assert!(parse_import("name\n\"Ana\n", 2, "en").unwrap_err().contains("never closed"));
     }
 }
+
+/// Malay translations for this module (see src/i18n.rs).
+pub const MS: crate::i18n::Dict = &[
+    ("Customer deleted.", "Pelanggan telah dipadam."),
+    ("Search name, email, phone or code", "Cari nama, e-mel, telefon atau kod"),
+    ("Clear", "Kosongkan"),
+    ("Import", "Import"),
+    ("+ Add customer", "+ Tambah pelanggan"),
+    ("No customers yet. Add them here or import a CSV file.", "Belum ada pelanggan. Tambah di sini atau import fail CSV."),
+    ("No customers match your search.", "Tiada pelanggan sepadan dengan carian anda."),
+    ("Contact", "Hubungan"),
+    ("Points", "Mata"),
+    ("Visits", "Lawatan"),
+    ("Total spent", "Jumlah perbelanjaan"),
+    ("Last visit", "Lawatan terakhir"),
+    ("{} customers in total.", "{} pelanggan keseluruhannya."),
+    ("Customer base", "Pangkalan pelanggan"),
+    ("City", "Bandar"),
+    ("Region", "Negeri"),
+    ("Postcode", "Poskod"),
+    ("Customer code", "Kod pelanggan"),
+    ("Optional, for example a loyalty card number. Must be unique.", "Pilihan, contohnya nombor kad kesetiaan. Mesti unik."),
+    ("Enter the customer's name.", "Masukkan nama pelanggan."),
+    ("Enter a valid email address, or leave the email blank.", "Masukkan alamat e-mel yang sah, atau biarkan e-mel kosong."),
+    ("The customer code {} is already used by {}.", "Kod pelanggan {} sudah digunakan oleh {}."),
+    ("Add customer", "Tambah pelanggan"),
+    ("Edit customer: {}", "Sunting pelanggan: {}"),
+    ("{} has {} receipt(s), so the customer can't be deleted: their sales history must be kept.", "{} mempunyai {} resit, jadi pelanggan ini tidak boleh dipadam: sejarah jualan mereka mesti disimpan."),
+    ("Customer added.", "Pelanggan telah ditambah."),
+    ("Changes saved.", "Perubahan telah disimpan."),
+    ("Points balance updated.", "Baki mata telah dikemas kini."),
+    ("Delete this customer? Customers with receipts can't be deleted.", "Padam pelanggan ini? Pelanggan yang mempunyai resit tidak boleh dipadam."),
+    ("Points balance", "Baki mata"),
+    ("First visit", "Lawatan pertama"),
+    ("Customer since", "Pelanggan sejak"),
+    ("Adjust points", "Laraskan mata"),
+    ("Points are worth their face value: one point is {}. Enter the new balance as an amount.", "Mata bernilai mengikut nilai muka: satu mata bersamaan {}. Masukkan baki baharu sebagai jumlah."),
+    ("New points balance", "Baki mata baharu"),
+    ("Set balance", "Tetapkan baki"),
+    ("Recent receipts", "Resit terkini"),
+    ("No receipts for this customer yet.", "Belum ada resit untuk pelanggan ini."),
+    ("Receipt", "Resit"),
+    ("Type", "Jenis"),
+    ("Points earned", "Mata diperoleh"),
+    ("Points redeemed", "Mata ditebus"),
+    ("Refund", "Bayaran balik"),
+    ("Sale", "Jualan"),
+    ("Cancelled", "Dibatalkan"),
+    ("Showing the latest {} of {} receipts.", "Memaparkan {} resit terkini daripada {}."),
+    ("Enter the new points balance as an amount, for example 12.50.", "Masukkan baki mata baharu sebagai jumlah, contohnya 12.50."),
+    ("The points balance can't be negative.", "Baki mata tidak boleh negatif."),
+    ("Paste CSV text below, or choose a .csv file to load it into the box. The first line must be the header:", "Tampal teks CSV di bawah, atau pilih fail .csv untuk dimuatkan ke dalam kotak. Baris pertama mestilah pengepala:"),
+    ("Only", "Hanya"),
+    ("is required; the other columns can be left empty or left out.", "diperlukan; lajur lain boleh dibiarkan kosong atau ditinggalkan."),
+    ("Points are amounts in your currency: 12.50 means {} (1,250 points).", "Mata ialah jumlah dalam mata wang anda: 12.50 bermaksud {} (1,250 mata)."),
+    ("Optional extra columns: address, city, region, postcode. Other columns are ignored, so a Sini Mart export can be imported back.", "Lajur tambahan pilihan: address, city, region, postcode. Lajur lain diabaikan, jadi eksport Sini Mart boleh diimport semula."),
+    ("Rows whose email or customer code already belongs to a customer are skipped.", "Baris yang e-mel atau kod pelanggannya sudah dimiliki pelanggan lain akan dilangkau."),
+    ("CSV file (optional)", "Fail CSV (pilihan)"),
+    ("CSV text", "Teks CSV"),
+    ("Import customers", "Import pelanggan"),
+    ("a customer with code \"{}\" already exists", "pelanggan dengan kod \"{}\" sudah wujud"),
+    ("a customer with email {} already exists", "pelanggan dengan e-mel {} sudah wujud"),
+    ("Created {} customer.", "{} pelanggan telah dicipta."),
+    ("Created {} customers.", "{} pelanggan telah dicipta."),
+    ("{} line was skipped.", "{} baris dilangkau."),
+    ("{} lines were skipped.", "{} baris dilangkau."),
+    ("Skipped lines", "Baris yang dilangkau"),
+    ("Line", "Baris"),
+    ("Reason", "Sebab"),
+    ("Go to customers", "Pergi ke pelanggan"),
+    ("Import more", "Import lagi"),
+    ("Line {} opens a quoted value that is never closed.", "Baris {} membuka nilai bertanda petik yang tidak pernah ditutup."),
+    ("The CSV is empty. Paste the header line ({}) and at least one customer.", "CSV kosong. Tampal baris pengepala ({}) dan sekurang-kurangnya seorang pelanggan."),
+    ("Line {}: the first line must be the header naming the columns, for example {}.", "Baris {}: baris pertama mestilah pengepala yang menamakan lajur, contohnya {}."),
+    ("it has {} values but the header has {} columns (put quotes around values that contain commas)", "ia mempunyai {} nilai tetapi pengepala mempunyai {} lajur (letakkan tanda petik pada nilai yang mengandungi koma)"),
+    ("the name is missing", "nama tiada"),
+    ("\"{}\" is not a valid email address", "\"{}\" bukan alamat e-mel yang sah"),
+    ("points can't be negative", "mata tidak boleh negatif"),
+    ("points \"{}\" is not an amount", "mata \"{}\" bukan satu jumlah"),
+    ("customer code \"{}\" is already used on line {}", "kod pelanggan \"{}\" sudah digunakan pada baris {}"),
+    ("email {} is already used on line {}", "e-mel {} sudah digunakan pada baris {}"),
+    ("Import at most {} customers at a time.", "Import paling banyak {} pelanggan pada satu masa."),
+];

@@ -15,10 +15,23 @@ pub fn to_local(ts: i64, tz_min: i64) -> DateTime<FixedOffset> {
     offset(tz_min).timestamp_opt(ts, 0).single().unwrap_or_else(|| offset(0).timestamp_opt(0, 0).unwrap())
 }
 
-/// "29 Nov 2026 14:05"
+/// "29 Nov 2026 14:05" (month in the current request's language)
 pub fn fmt_dt(ts: i64, tz_min: i64) -> String {
-    to_local(ts, tz_min).format("%d %b %Y %H:%M").to_string()
+    localize(to_local(ts, tz_min).format("%d %b %Y %H:%M").to_string(), &crate::i18n::current())
 }
+/// Month and weekday abbreviations in the given language ("ms" turns "Nov"/"Mon" into "Nov"/"Isn").
+pub fn localize(s: String, lang: &str) -> String {
+    if lang != "ms" {
+        return s;
+    }
+    const MAP: &[(&str, &str)] = &[
+        ("Mar", "Mac"), ("May", "Mei"), ("Aug", "Ogo"), ("Oct", "Okt"), ("Dec", "Dis"),
+        ("Mon", "Isn"), ("Tue", "Sel"), ("Wed", "Rab"), ("Thu", "Kha"), ("Fri", "Jum"), ("Sat", "Sab"), ("Sun", "Ahd"),
+        ("Week of", "Minggu bermula"),
+    ];
+    MAP.iter().fold(s, |acc, (en, ms)| acc.replace(en, ms))
+}
+
 
 /// "2026-11-29"
 pub fn fmt_date(ts: i64, tz_min: i64) -> String {
@@ -115,9 +128,10 @@ pub fn bucket_start(d: NaiveDate, period: &str) -> NaiveDate {
 
 /// Label for a bucket: "29 Nov", "Week of 23 Nov", "Nov 2026"
 pub fn bucket_label(d: NaiveDate, period: &str) -> String {
-    match period {
+    let s = match period {
         "week" => format!("Week of {}", d.format("%d %b")),
         "month" => d.format("%b %Y").to_string(),
         _ => d.format("%a %d %b").to_string(),
-    }
+    };
+    localize(s, &crate::i18n::current())
 }

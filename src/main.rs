@@ -1,6 +1,7 @@
 mod auth;
 mod db;
 mod error;
+mod i18n;
 mod money;
 mod routes;
 mod sales;

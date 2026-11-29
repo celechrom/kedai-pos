@@ -1,5 +1,5 @@
 //! Browser POS: device picker, the selling screen (static/pos.js) and its JSON endpoints:
-//! menu data, quotes, sales, refunds, receipts, shifts, time clock and quick customer lookup.
+//! menu data, quotes, sales, refunds, receipts, open tickets, shifts, time clock and quick customer lookup.
 //!
 //! The signed-in session opens the POS; each action can carry an employee `pin` so several cashiers can
 //! share one device. Without a PIN the signed-in employee is used.
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use crate::{
     auth::Ctx,
     db::variant_label,
+    i18n::{self, t, tf},
     money,
     sales::{self, Mode},
     state::AppState,
@@ -35,6 +36,9 @@ pub fn router() -> Router<AppState> {
         .route("/pos/receipts/{id}", get(pos_receipt))
         .route("/pos/receipts/{id}/print", get(pos_print))
         .route("/pos/refund", post(pos_refund))
+        .route("/pos/tickets", get(ticket_list).post(ticket_save))
+        .route("/pos/tickets/{id}", get(ticket_get))
+        .route("/pos/tickets/{id}/delete", post(ticket_delete))
         .route("/pos/shift", get(shift_status))
         .route("/pos/shift/open", post(shift_open))
         .route("/pos/shift/move", post(shift_move))
@@ -59,7 +63,7 @@ impl From<anyhow::Error> for PosError {
             Some(m) => PosError(StatusCode::BAD_REQUEST, m),
             None => {
                 tracing::error!("pos error: {e:#}");
-                PosError(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong. Try again.".into())
+                PosError(StatusCode::INTERNAL_SERVER_ERROR, t("Something went wrong. Try again.").into())
             }
         }
     }
@@ -75,8 +79,12 @@ fn err(msg: impl Into<String>) -> PosError {
     PosError(StatusCode::BAD_REQUEST, msg.into())
 }
 
-fn forbidden(msg: &str) -> PosError {
+fn forbidden(msg: impl Into<String>) -> PosError {
     PosError(StatusCode::FORBIDDEN, msg.into())
+}
+
+fn no_pos() -> PosError {
+    forbidden(t("No POS access."))
 }
 
 type PosResult<T> = Result<T, PosError>;
@@ -100,7 +108,7 @@ async fn device(st: &AppState, ctx: &Ctx, id: i64) -> PosResult<Device> {
     .bind(ctx.business_id)
     .fetch_optional(&st.db)
     .await?
-    .ok_or_else(|| PosError(StatusCode::NOT_FOUND, "Unknown POS device.".into()))
+    .ok_or_else(|| PosError(StatusCode::NOT_FOUND, t("Unknown POS device.").into()))
 }
 
 /// The employee acting at the POS (by PIN, or the signed-in employee).
@@ -129,16 +137,16 @@ async fn actor(st: &AppState, ctx: &Ctx, pin: Option<&str>, store_id: i64) -> Po
             .bind(p)
             .fetch_optional(&st.db)
             .await?
-            .ok_or_else(|| forbidden("Wrong PIN."))?,
+            .ok_or_else(|| forbidden(t("Wrong PIN.")))?,
         None => sqlx::query_as::<_, Actor>(&format!("{base} AND e.id = ?"))
             .bind(ctx.business_id)
             .bind(ctx.employee_id)
             .fetch_optional(&st.db)
             .await?
-            .ok_or_else(|| forbidden("Your account is inactive."))?,
+            .ok_or_else(|| forbidden(t("Your account is inactive.")))?,
     };
     if !(a.is_owner || a.pos_access) {
-        return Err(forbidden(&format!("{} doesn't have POS access.", a.name)));
+        return Err(forbidden(tf("{} doesn't have POS access.", &[&a.name])));
     }
     if !a.is_owner && !a.all_stores {
         let ok: Option<i64> = sqlx::query_scalar("SELECT store_id FROM employee_stores WHERE employee_id = ? AND store_id = ?")
@@ -147,7 +155,7 @@ async fn actor(st: &AppState, ctx: &Ctx, pin: Option<&str>, store_id: i64) -> Po
             .fetch_optional(&st.db)
             .await?;
         if ok.is_none() {
-            return Err(forbidden(&format!("{} can't work in this store.", a.name)));
+            return Err(forbidden(tf("{} can't work in this store.", &[&a.name])));
         }
     }
     Ok(a)
@@ -177,68 +185,74 @@ async fn pos_page(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
     let chosen = q.device.filter(|d| devices.iter().any(|x| x.0 == *d)).or(if devices.len() == 1 { Some(devices[0].0) } else { None });
     let Some(dev) = chosen else {
         return ui::auth_page(
-            "Choose a POS device",
+            ctx.t("Choose a POS device"),
             html! {
-                h1 { "Choose a POS device" }
-                @if devices.is_empty() { p { "There are no POS devices. " a href="/settings/devices/new" { "Add one" } } }
-                div.stack style="display:grid;gap:8px" {
+                h1 { (ctx.t("Choose a POS device")) }
+                @if devices.is_empty() { p { (ctx.t("There are no POS devices.")) " " a href="/settings/devices/new" { (ctx.t("Add one")) } } }
+                div style="display:grid;gap:8px" {
                     @for (id, name, store) in &devices { a.btn href=(format!("/pos?device={id}")) { (name) " · " (store) } }
                 }
-                p { a href="/" { "← Back office" } }
+                p { a href="/" { "← " (ctx.t("Back office")) } }
             },
         )
         .into_response();
     };
+    let bt = |id: &str, label: &'static str| html! { button.btn.small type="button" id=(id) { (ctx.t(label)) } };
     Html(
         html! {
             (DOCTYPE)
-            html lang="en" {
+            html lang=(ctx.lang()) {
                 head {
                     meta charset="utf-8";
                     meta name="viewport" content="width=device-width, initial-scale=1";
-                    title { "POS · Kedai" }
+                    meta name="theme-color" content="#ff7518";
+                    title { "POS · " (ui::BRAND) }
+                    link rel="icon" type="image/png" href="/static/brand/icon-192.png";
                     link rel="stylesheet" href="/static/app.css";
                 }
                 body.pos {
                     header.topbar {
-                        a.brand href="/" title="Back office" { span.logo { "K" } }
-                        strong #pos-title { "POS" }
+                        a.brand href="/" title=(ctx.t("Back office")) { img src="/static/brand/mascot.png" alt=(ui::BRAND) width="30" height="36"; }
+                        h1.app-title #pos-title { "POS" }
                         span.biz #pos-who {}
                         span.spacer {}
                         span #pos-shift {}
-                        button.btn.small type="button" #btn-clock { "Clock in/out" }
-                        button.btn.small type="button" #btn-receipts { "Receipts" }
-                        button.btn.small type="button" #btn-shift { "Shift" }
-                        button.btn.small type="button" #btn-pin { "Switch cashier" }
+                        (bt("btn-tickets", "Held sales"))
+                        (bt("btn-clock", "Clock in/out"))
+                        (bt("btn-receipts", "Receipts"))
+                        (bt("btn-shift", "Shift"))
+                        (bt("btn-pin", "Switch cashier"))
                     }
                     div.pos-shell {
                         section.pos-main {
                             div.toolbar style="margin:0" {
-                                input #pos-search type="search" placeholder="Search or scan barcode" style="flex:1;min-width:160px";
+                                input #pos-search type="search" placeholder=(ctx.t("Search or scan barcode")) style="flex:1;min-width:160px";
                             }
                             div.pos-cats #pos-cats {}
                             div.pos-grid #pos-grid {}
                         }
                         aside.pos-ticket {
                             header {
+                                div.ticket-name #ticket-name {}
                                 div style="display:flex;gap:8px" {
-                                    button.btn style="flex:1" type="button" #btn-customer { "+ Customer" }
-                                    select #pos-dining style="flex:1" {}
+                                    button.btn style="flex:1" type="button" #btn-customer { (ctx.t("+ Customer")) }
+                                    select #pos-dining style="flex:1" aria-label=(ctx.t("Dining option")) {}
                                 }
                             }
                             div.pos-lines #pos-lines {}
                             div.pos-totals #pos-totals {}
                             div.pos-pay {
                                 div style="display:flex;gap:8px" {
-                                    button.btn style="flex:1" type="button" #btn-discount { "Discounts" }
-                                    button.btn style="flex:1" type="button" #btn-clear { "Clear" }
+                                    button.btn style="flex:1" type="button" #btn-discount { (ctx.t("Discounts")) }
+                                    button.btn style="flex:1" type="button" #btn-save { (ctx.t("Hold")) }
+                                    button.btn style="flex:1" type="button" #btn-clear { (ctx.t("Clear")) }
                                 }
-                                button.btn.primary type="button" #btn-charge { "Charge" }
+                                button.btn.primary type="button" #btn-charge { (ctx.t("Charge")) }
                             }
                         }
                     }
                     dialog #dlg {}
-                    script { (maud::PreEscaped(format!("window.KEDAI_POS={};", json!({ "device": dev })))) }
+                    script { (maud::PreEscaped(format!("window.SM_POS={};", json!({ "device": dev })))) }
                     script src="/static/pos.js" {}
                 }
             }
@@ -249,6 +263,19 @@ async fn pos_page(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
 }
 
 // ---------------- data ----------------
+
+#[derive(sqlx::FromRow)]
+struct PosItem {
+    id: i64,
+    name: String,
+    color: String,
+    category_id: Option<i64>,
+    sold_by: String,
+    track_stock: bool,
+    shape: String,
+    use_image: bool,
+    image_at: Option<i64>,
+}
 
 #[derive(sqlx::FromRow)]
 struct PosVariant {
@@ -263,16 +290,22 @@ struct PosVariant {
     in_stock: f64,
 }
 
+fn presets(s: &str) -> Vec<f64> {
+    s.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).filter(|p| *p > 0.0 && *p <= 100.0).take(3).collect()
+}
+
 async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     let dev = device(&st, &ctx, q.device.unwrap_or(0)).await?;
     let b = &ctx.biz;
     let cats: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, name, color FROM categories WHERE business_id = ? ORDER BY name")
         .bind(ctx.business_id)
         .fetch_all(&st.db)
         .await?;
-    let items: Vec<(i64, String, String, Option<i64>, String, bool)> = sqlx::query_as(
-        "SELECT id, name, color, category_id, sold_by, track_stock FROM items WHERE business_id = ? AND deleted = 0 ORDER BY name",
+    let items = sqlx::query_as::<_, PosItem>(
+        "SELECT i.id, i.name, i.color, i.category_id, i.sold_by, i.track_stock, i.shape, i.use_image, \
+                (SELECT updated_at FROM item_images im WHERE im.item_id = i.id) AS image_at \
+         FROM items i WHERE i.business_id = ? AND i.deleted = 0 ORDER BY i.name",
     )
     .bind(ctx.business_id)
     .fetch_all(&st.db)
@@ -308,12 +341,21 @@ async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
             .bind(ctx.business_id)
             .fetch_all(&st.db)
             .await?;
-    let pays: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, name, method FROM payment_types WHERE business_id = ? ORDER BY sort, id")
-        .bind(ctx.business_id)
-        .fetch_all(&st.db)
-        .await?;
+    let pays: Vec<(i64, String, String, i64, bool, String)> = sqlx::query_as(
+        "SELECT id, name, method, rounding, tips_enabled, tips_presets FROM payment_types WHERE business_id = ? ORDER BY sort, id",
+    )
+    .bind(ctx.business_id)
+    .fetch_all(&st.db)
+    .await?;
     let dining: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, name FROM dining_options WHERE business_id = ? AND store_id = ? AND available = 1 ORDER BY sort, id",
+    )
+    .bind(ctx.business_id)
+    .bind(dev.store_id)
+    .fetch_all(&st.db)
+    .await?;
+    let predefined: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM predefined_tickets WHERE business_id = ? AND store_id = ? ORDER BY sort, id",
     )
     .bind(ctx.business_id)
     .bind(dev.store_id)
@@ -322,10 +364,10 @@ async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
 
     let items_json: Vec<Value> = items
         .iter()
-        .filter_map(|(id, name, color, cat, sold_by, track)| {
+        .filter_map(|it| {
             let vs: Vec<Value> = variants
                 .iter()
-                .filter(|v| v.item_id == *id)
+                .filter(|v| v.item_id == it.id)
                 .map(|v| {
                     json!({ "id": v.id, "label": variant_label(&v.opt1, &v.opt2, &v.opt3), "sku": v.sku, "barcode": v.barcode,
                             "price": v.price, "in_stock": v.in_stock })
@@ -334,15 +376,21 @@ async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
             if vs.is_empty() {
                 return None;
             }
-            let mids: Vec<i64> = item_mods.iter().filter(|m| m.0 == *id).map(|m| m.1).collect();
-            Some(json!({ "id": id, "name": name, "color": color, "category_id": cat, "sold_by": sold_by, "track_stock": track,
+            let mids: Vec<i64> = item_mods.iter().filter(|m| m.0 == it.id).map(|m| m.1).collect();
+            let image = match (it.use_image, it.image_at) {
+                (true, Some(at)) => Some(format!("/items/{}/image?v={at}", it.id)),
+                _ => None,
+            };
+            Some(json!({ "id": it.id, "name": it.name, "color": it.color, "shape": it.shape, "image": image,
+                         "category_id": it.category_id, "sold_by": it.sold_by, "track_stock": it.track_stock,
                          "modifier_ids": mids, "variants": vs }))
         })
         .collect();
     Ok(Json(json!({
         "business": { "name": b.name, "currency_symbol": b.currency_symbol, "decimals": b.currency_decimals,
                       "loyalty_percent": b.loyalty_percent, "feat_shifts": b.feat_shifts, "feat_timeclock": b.feat_timeclock,
-                      "feat_dining_options": b.feat_dining_options, "feat_negative_stock_alerts": b.feat_negative_stock_alerts },
+                      "feat_dining_options": b.feat_dining_options, "feat_negative_stock_alerts": b.feat_negative_stock_alerts,
+                      "feat_open_tickets": b.feat_open_tickets, "feat_weight_barcodes": b.feat_weight_barcodes, "language": b.language },
         "store": { "id": dev.store_id, "name": dev.store },
         "device": { "id": dev.id, "name": dev.name },
         "employee": { "id": ctx.employee_id, "name": ctx.name },
@@ -351,8 +399,11 @@ async fn pos_data(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>
         "modifiers": mods.iter().map(|(id, n)| json!({ "id": id, "name": n,
             "options": opts.iter().filter(|o| o.1 == *id).map(|o| json!({ "id": o.0, "name": o.2, "price": o.3 })).collect::<Vec<_>>() })).collect::<Vec<_>>(),
         "discounts": discounts.iter().map(|(id, n, k, v, r)| json!({ "id": id, "name": n, "kind": k, "value": v, "restricted": r })).collect::<Vec<_>>(),
-        "payment_types": pays.iter().map(|(id, n, m)| json!({ "id": id, "name": n, "method": m })).collect::<Vec<_>>(),
+        "payment_types": pays.iter().map(|(id, n, m, r, te, tp)| json!({ "id": id, "name": n, "method": m,
+            "rounding": if m == "cash" { *r } else { 0 }, "tips": if *te { presets(tp) } else { vec![] }, "tips_enabled": te })).collect::<Vec<_>>(),
         "dining_options": dining.iter().map(|(id, n)| json!({ "id": id, "name": n })).collect::<Vec<_>>(),
+        "predefined_tickets": predefined.iter().map(|(n,)| n.clone()).collect::<Vec<_>>(),
+        "t": i18n::client_table(&b.language, MS_CLIENT),
     })))
 }
 
@@ -363,7 +414,7 @@ struct PinIn {
 }
 
 async fn pin_check(ctx: Ctx, State(st): State<AppState>, Json(b): Json<PinIn>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     let dev = device(&st, &ctx, b.device_id).await?;
     let a = actor(&st, &ctx, Some(&b.pin), dev.store_id).await?;
     Ok(Json(json!({ "id": a.id, "name": a.name, "can_refund": a.can("pos_refund"), "can_discount": a.can("pos_discount"),
@@ -377,11 +428,14 @@ struct SaleIn {
     device_id: i64,
     #[serde(default)]
     pin: Option<String>,
+    /// open ticket this sale settles (deleted after the sale)
+    #[serde(default)]
+    ticket_id: Option<i64>,
     sale: sales::SaleInput,
 }
 
-async fn prepare(st: &AppState, ctx: &Ctx, b: &mut SaleIn) -> PosResult<Actor> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+async fn prepare(st: &AppState, ctx: &Ctx, b: &mut SaleIn) -> PosResult<(Actor, Device)> {
+    ctx.require_pos().map_err(|_| no_pos())?;
     let dev = device(st, ctx, b.device_id).await?;
     b.sale.store_id = dev.store_id;
     b.sale.device_id = Some(dev.id);
@@ -397,14 +451,14 @@ async fn prepare(st: &AppState, ctx: &Ctx, b: &mut SaleIn) -> PosResult<Actor> {
             restricted |= r.unwrap_or(false);
         }
         if restricted && !a.can("pos_discount") {
-            return Err(forbidden(&format!("{} can't apply restricted discounts.", a.name)));
+            return Err(forbidden(tf("{} can't apply restricted discounts.", &[&a.name])));
         }
     }
-    Ok(a)
+    Ok((a, dev))
 }
 
 async fn pos_quote(ctx: Ctx, State(st): State<AppState>, Json(mut b): Json<SaleIn>) -> PosResult<Json<sales::SaleResult>> {
-    let a = prepare(&st, &ctx, &mut b).await?;
+    let (a, _) = prepare(&st, &ctx, &mut b).await?;
     if b.sale.lines.is_empty() {
         return Ok(Json(sales::SaleResult::default()));
     }
@@ -414,15 +468,145 @@ async fn pos_quote(ctx: Ctx, State(st): State<AppState>, Json(mut b): Json<SaleI
 }
 
 async fn pos_sale(ctx: Ctx, State(st): State<AppState>, Json(mut b): Json<SaleIn>) -> PosResult<Json<sales::SaleResult>> {
-    let a = prepare(&st, &ctx, &mut b).await?;
+    let (a, dev) = prepare(&st, &ctx, &mut b).await?;
     let mut tx = st.db.begin().await?;
     let r = sales::record_sale(&mut tx, ctx.business_id, a.id, &b.sale, Mode::Commit).await?;
+    if let Some(tid) = b.ticket_id {
+        sqlx::query("DELETE FROM open_tickets WHERE id = ? AND business_id = ? AND store_id = ?")
+            .bind(tid)
+            .bind(ctx.business_id)
+            .bind(dev.store_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     webhooks::fire(&st, ctx.business_id, "receipts.created", json!({ "receipt_id": r.receipt_id, "number": r.number, "kind": "sale", "total": r.total }));
     if let Some(c) = b.sale.customer_id {
         webhooks::fire(&st, ctx.business_id, "customers.updated", json!({ "customer_id": c }));
     }
     Ok(Json(r))
+}
+
+// ---------------- open tickets ----------------
+
+async fn tickets_on(ctx: &Ctx) -> PosResult<()> {
+    ctx.require_pos().map_err(|_| no_pos())?;
+    if !ctx.biz.feat_open_tickets {
+        return Err(err(t("Holding sales is turned off in Settings → Features.")));
+    }
+    Ok(())
+}
+
+async fn ticket_list(ctx: Ctx, State(st): State<AppState>, Query(q): Query<DeviceQ>) -> PosResult<Json<Value>> {
+    tickets_on(&ctx).await?;
+    let dev = device(&st, &ctx, q.device.unwrap_or(0)).await?;
+    let rows: Vec<(i64, String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT o.id, o.name, o.comment, o.total, o.updated_at, e.name FROM open_tickets o LEFT JOIN employees e ON e.id = o.employee_id \
+         WHERE o.business_id = ? AND o.store_id = ? ORDER BY o.updated_at DESC",
+    )
+    .bind(ctx.business_id)
+    .bind(dev.store_id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(json!(rows
+        .iter()
+        .map(|(id, n, c, total, at, e)| json!({ "id": id, "name": n, "comment": c, "total": total, "at": ctx.dt(*at), "employee": e }))
+        .collect::<Vec<_>>())))
+}
+
+#[derive(Deserialize)]
+struct TicketIn {
+    device_id: i64,
+    #[serde(default)]
+    pin: Option<String>,
+    #[serde(default)]
+    id: Option<i64>,
+    name: String,
+    #[serde(default)]
+    comment: String,
+    payload: Value,
+    #[serde(default)]
+    total: i64,
+}
+
+async fn ticket_save(ctx: Ctx, State(st): State<AppState>, Json(b): Json<TicketIn>) -> PosResult<Json<Value>> {
+    tickets_on(&ctx).await?;
+    let dev = device(&st, &ctx, b.device_id).await?;
+    let a = actor(&st, &ctx, b.pin.as_deref(), dev.store_id).await?;
+    let name = b.name.trim();
+    if name.is_empty() {
+        return Err(err(t("Give the held sale a name.")));
+    }
+    if !b.payload.is_object() {
+        return Err(err(t("The ticket is empty.")));
+    }
+    let payload = b.payload.to_string();
+    if payload.len() > 200_000 {
+        return Err(err(t("This sale is too large to hold.")));
+    }
+    let now = timeutil::now();
+    let id = match b.id {
+        Some(id) => {
+            let r = sqlx::query(
+                "UPDATE open_tickets SET name = ?, comment = ?, payload = ?, total = ?, employee_id = ?, device_id = ?, updated_at = ? \
+                 WHERE id = ? AND business_id = ? AND store_id = ?",
+            )
+            .bind(name)
+            .bind(b.comment.trim())
+            .bind(&payload)
+            .bind(b.total)
+            .bind(a.id)
+            .bind(dev.id)
+            .bind(now)
+            .bind(id)
+            .bind(ctx.business_id)
+            .bind(dev.store_id)
+            .execute(&st.db)
+            .await?;
+            if r.rows_affected() == 0 {
+                return Err(PosError(StatusCode::NOT_FOUND, t("That held sale was already closed.").into()));
+            }
+            id
+        }
+        None => sqlx::query_scalar(
+            "INSERT INTO open_tickets (business_id, store_id, device_id, employee_id, name, comment, payload, total, created_at, updated_at) \
+             VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id",
+        )
+        .bind(ctx.business_id)
+        .bind(dev.store_id)
+        .bind(dev.id)
+        .bind(a.id)
+        .bind(name)
+        .bind(b.comment.trim())
+        .bind(&payload)
+        .bind(b.total)
+        .bind(now)
+        .bind(now)
+        .fetch_one(&st.db)
+        .await?,
+    };
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn ticket_get(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> PosResult<Json<Value>> {
+    tickets_on(&ctx).await?;
+    let r: Option<(i64, String, String, String)> =
+        sqlx::query_as("SELECT id, name, comment, payload FROM open_tickets WHERE id = ? AND business_id = ?")
+            .bind(id)
+            .bind(ctx.business_id)
+            .fetch_optional(&st.db)
+            .await?;
+    let Some((id, name, comment, payload)) = r else {
+        return Err(PosError(StatusCode::NOT_FOUND, t("That held sale was already closed.").into()));
+    };
+    let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    Ok(Json(json!({ "id": id, "name": name, "comment": comment, "payload": payload })))
+}
+
+async fn ticket_delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> PosResult<Json<Value>> {
+    tickets_on(&ctx).await?;
+    sqlx::query("DELETE FROM open_tickets WHERE id = ? AND business_id = ?").bind(id).bind(ctx.business_id).execute(&st.db).await?;
+    Ok(Json(json!({ "deleted": id })))
 }
 
 // ---------------- receipts + refunds ----------------
@@ -435,10 +619,10 @@ struct ReceiptsQ {
 }
 
 async fn pos_receipts(ctx: Ctx, State(st): State<AppState>, Query(q): Query<ReceiptsQ>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     let dev = device(&st, &ctx, q.device).await?;
     let rows: Vec<(i64, String, String, i64, i64, Option<String>, bool)> = sqlx::query_as(
-        "SELECT r.id, r.number, r.kind, r.created_at, r.total, c.name, r.cancelled FROM receipts r \
+        "SELECT r.id, r.number, r.kind, r.created_at, r.total + r.tip + r.rounding, c.name, r.cancelled FROM receipts r \
          LEFT JOIN customers c ON c.id = r.customer_id \
          WHERE r.business_id = ? AND r.store_id = ? AND (? = '' OR r.number LIKE ?) ORDER BY r.created_at DESC, r.id DESC LIMIT 50",
     )
@@ -455,10 +639,31 @@ async fn pos_receipts(ctx: Ctx, State(st): State<AppState>, Query(q): Query<Rece
         .collect::<Vec<_>>())))
 }
 
+#[derive(sqlx::FromRow)]
+struct ReceiptRow {
+    id: i64,
+    number: String,
+    kind: String,
+    created_at: i64,
+    gross: i64,
+    discount: i64,
+    tax_added: i64,
+    tax_included: i64,
+    total: i64,
+    tip: i64,
+    rounding: i64,
+    points_earned: i64,
+    points_redeemed: i64,
+    customer: Option<String>,
+    employee: String,
+    cancelled: bool,
+    refund_of: Option<i64>,
+}
+
 async fn receipt_json(st: &AppState, ctx: &Ctx, id: i64) -> PosResult<Value> {
-    let r: Option<(i64, String, String, i64, i64, i64, i64, i64, i64, i64, i64, Option<String>, String, bool, Option<i64>)> = sqlx::query_as(
-        "SELECT r.id, r.number, r.kind, r.created_at, r.gross, r.discount, r.tax_added, r.tax_included, r.total, r.points_earned, \
-                r.points_redeemed, c.name, e.name, r.cancelled, r.refund_of \
+    let r = sqlx::query_as::<_, ReceiptRow>(
+        "SELECT r.id, r.number, r.kind, r.created_at, r.gross, r.discount, r.tax_added, r.tax_included, r.total, r.tip, r.rounding, \
+                r.points_earned, r.points_redeemed, c.name AS customer, e.name AS employee, r.cancelled, r.refund_of \
          FROM receipts r JOIN employees e ON e.id = r.employee_id LEFT JOIN customers c ON c.id = r.customer_id \
          WHERE r.id = ? AND r.business_id = ?",
     )
@@ -466,22 +671,23 @@ async fn receipt_json(st: &AppState, ctx: &Ctx, id: i64) -> PosResult<Value> {
     .bind(ctx.business_id)
     .fetch_optional(&st.db)
     .await?;
-    let Some((rid, number, kind, at, gross, discount, tax_added, tax_included, total, earned, redeemed, cust, emp, cancelled, refund_of)) = r else {
-        return Err(PosError(StatusCode::NOT_FOUND, "Receipt not found.".into()));
+    let Some(r) = r else {
+        return Err(PosError(StatusCode::NOT_FOUND, t("Receipt not found.").into()));
     };
     let lines: Vec<(i64, String, String, f64, f64, i64, i64)> = sqlx::query_as(
         "SELECT id, name, variant_name, quantity, refunded_qty, unit_price, net FROM receipt_lines WHERE receipt_id = ? ORDER BY id",
     )
-    .bind(rid)
+    .bind(r.id)
     .fetch_all(&st.db)
     .await?;
-    let mods: Vec<(i64, String)> = sqlx::query_as("SELECT line_id, name FROM receipt_line_modifiers WHERE receipt_id = ?").bind(rid).fetch_all(&st.db).await?;
-    let pays: Vec<(String, i64)> = sqlx::query_as("SELECT name, amount FROM receipt_payments WHERE receipt_id = ?").bind(rid).fetch_all(&st.db).await?;
-    let refunds: Vec<(i64, String)> = sqlx::query_as("SELECT id, number FROM receipts WHERE refund_of = ? AND cancelled = 0").bind(rid).fetch_all(&st.db).await?;
+    let mods: Vec<(i64, String)> = sqlx::query_as("SELECT line_id, name FROM receipt_line_modifiers WHERE receipt_id = ?").bind(r.id).fetch_all(&st.db).await?;
+    let pays: Vec<(String, i64)> = sqlx::query_as("SELECT name, amount FROM receipt_payments WHERE receipt_id = ?").bind(r.id).fetch_all(&st.db).await?;
+    let refunds: Vec<(i64, String)> = sqlx::query_as("SELECT id, number FROM receipts WHERE refund_of = ? AND cancelled = 0").bind(r.id).fetch_all(&st.db).await?;
     Ok(json!({
-        "id": rid, "number": number, "kind": kind, "at": ctx.dt(at), "gross": gross, "discount": discount, "tax_added": tax_added,
-        "tax_included": tax_included, "total": total, "points_earned": earned, "points_redeemed": redeemed, "customer": cust,
-        "employee": emp, "cancelled": cancelled, "refund_of": refund_of,
+        "id": r.id, "number": r.number, "kind": r.kind, "at": ctx.dt(r.created_at), "gross": r.gross, "discount": r.discount,
+        "tax_added": r.tax_added, "tax_included": r.tax_included, "total": r.total, "tip": r.tip, "rounding": r.rounding,
+        "collected": r.total + r.tip + r.rounding, "points_earned": r.points_earned, "points_redeemed": r.points_redeemed,
+        "customer": r.customer, "employee": r.employee, "cancelled": r.cancelled, "refund_of": r.refund_of,
         "lines": lines.iter().map(|(lid, n, v, q, rq, up, net)| json!({ "id": lid, "name": n, "variant": v, "quantity": q,
             "refunded": rq, "unit_price": up, "net": net,
             "modifiers": mods.iter().filter(|m| m.0 == *lid).map(|m| m.1.clone()).collect::<Vec<_>>() })).collect::<Vec<_>>(),
@@ -491,7 +697,7 @@ async fn receipt_json(st: &AppState, ctx: &Ctx, id: i64) -> PosResult<Value> {
 }
 
 async fn pos_receipt(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     Ok(Json(receipt_json(&st, &ctx, id).await?))
 }
 
@@ -505,11 +711,11 @@ struct RefundIn {
 }
 
 async fn pos_refund(ctx: Ctx, State(st): State<AppState>, Json(b): Json<RefundIn>) -> PosResult<Json<sales::SaleResult>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     let dev = device(&st, &ctx, b.device_id).await?;
     let a = actor(&st, &ctx, b.pin.as_deref(), dev.store_id).await?;
     if !a.can("pos_refund") {
-        return Err(forbidden(&format!("{} can't issue refunds.", a.name)));
+        return Err(forbidden(tf("{} can't issue refunds.", &[&a.name])));
     }
     let mut tx = st.db.begin().await?;
     let r = sales::record_refund(
@@ -554,11 +760,12 @@ async fn pos_print(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) ->
         .unwrap_or_default();
     let b = &ctx.biz;
     let m = |k: &str| ctx.money(r[k].as_i64().unwrap_or(0));
+    let amt = |k: &str| r[k].as_i64().unwrap_or(0);
     Html(
         html! {
             (DOCTYPE)
-            html lang="en" { head {
-                meta charset="utf-8"; title { "Receipt " (r["number"].as_str().unwrap_or("")) }
+            html lang=(ctx.lang()) { head {
+                meta charset="utf-8"; title { (ctx.t("Receipt")) " " (r["number"].as_str().unwrap_or("")) }
                 style { "body{font:13px/1.4 ui-monospace,Menlo,monospace;max-width:300px;margin:12px auto;color:#000;background:#fff}\
                          .c{text-align:center}.r{display:flex;justify-content:space-between;gap:8px}hr{border:0;border-top:1px dashed #000}\
                          .b{font-weight:700}.m{color:#444;padding-left:10px}@media print{.np{display:none}}" }
@@ -566,9 +773,13 @@ async fn pos_print(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) ->
             body {
                 @if !b.receipt_header.is_empty() { p.c { (b.receipt_header) } }
                 @if let Some((n, a, p)) = &store { p.c { strong { (n) } br; (a) @if !p.is_empty() { br; (p) } } }
-                p.c.b { @if r["kind"] == "refund" { "REFUND " } "#" (r["number"].as_str().unwrap_or("")) @if r["cancelled"] == true { " (CANCELLED)" } }
-                p { (r["at"].as_str().unwrap_or("")) br; "Cashier: " (r["employee"].as_str().unwrap_or(""))
-                    @if b.receipt_show_customer { @if let Some(c) = r["customer"].as_str() { br; "Customer: " (c) } } }
+                p.c.b {
+                    @if r["kind"] == "refund" { (ctx.t("REFUND")) " " }
+                    "#" (r["number"].as_str().unwrap_or(""))
+                    @if r["cancelled"] == true { " (" (ctx.t("CANCELLED")) ")" }
+                }
+                p { (r["at"].as_str().unwrap_or("")) br; (ctx.t("Cashier")) ": " (r["employee"].as_str().unwrap_or(""))
+                    @if b.receipt_show_customer { @if let Some(c) = r["customer"].as_str() { br; (ctx.t("Customer")) ": " (c) } } }
                 hr;
                 @for l in r["lines"].as_array().into_iter().flatten() {
                     div.r { span { (l["name"].as_str().unwrap_or("")) @if l["variant"].as_str().map(|s| !s.is_empty()).unwrap_or(false) { " (" (l["variant"].as_str().unwrap_or("")) ")" } }
@@ -578,18 +789,21 @@ async fn pos_print(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) ->
                 }
                 @if b.receipt_show_notes { @for (n, note) in &notes { div.m { (n) ": " (note) } } }
                 hr;
-                div.r { span { "Subtotal" } span { (m("gross")) } }
-                @if r["discount"].as_i64().unwrap_or(0) > 0 { div.r { span { "Discounts" } span { "-" (m("discount")) } } }
-                @for (n, rate, kind, amt) in &taxes { div.r { span { (n) " " (money::fmt_pct(*rate)) "%" @if kind == "included" { " (incl.)" } } span { (ctx.money(*amt)) } } }
-                div.r.b { span { "TOTAL" } span { (m("total")) } }
+                div.r { span { (ctx.t("Subtotal")) } span { (m("gross")) } }
+                @if amt("discount") > 0 { div.r { span { (ctx.t("Discounts")) } span { "-" (m("discount")) } } }
+                @for (n, rate, kind, a) in &taxes { div.r { span { (n) " " (money::fmt_pct(*rate)) "%" @if kind == "included" { " (" (ctx.t("incl.")) ")" } } span { (ctx.money(*a)) } } }
+                div.r.b { span { (ctx.t("TOTAL")) } span { (m("total")) } }
+                @if amt("tip") != 0 { div.r { span { (ctx.t("Tip")) } span { (m("tip")) } } }
+                @if amt("rounding") != 0 { div.r { span { (ctx.t("Rounding")) } span { (m("rounding")) } } }
+                @if amt("tip") != 0 || amt("rounding") != 0 { div.r.b { span { (ctx.t("Paid")) } span { (m("collected")) } } }
                 @for p in r["payments"].as_array().into_iter().flatten() { div.r { span { (p["name"].as_str().unwrap_or("")) } span { (ctx.money(p["amount"].as_i64().unwrap_or(0))) } } }
                 @if b.receipt_show_customer && r["customer"].is_string() {
                     hr;
-                    @if r["points_earned"].as_i64().unwrap_or(0) > 0 { div.r { span { "Points earned" } span { (m("points_earned")) } } }
-                    @if r["points_redeemed"].as_i64().unwrap_or(0) > 0 { div.r { span { "Points used" } span { (m("points_redeemed")) } } }
+                    @if amt("points_earned") > 0 { div.r { span { (ctx.t("Points earned")) } span { (m("points_earned")) } } }
+                    @if amt("points_redeemed") > 0 { div.r { span { (ctx.t("Points used")) } span { (m("points_redeemed")) } } }
                 }
                 @if !b.receipt_footer.is_empty() { hr; p.c { (b.receipt_footer) } }
-                p.c.np { button onclick="window.print()" { "Print" } " " button onclick="window.close()" { "Close" } }
+                p.c.np { button onclick="window.print()" { (ctx.t("Print")) } " " button onclick="window.close()" { (ctx.t("Close")) } }
                 script { "window.addEventListener('load',function(){setTimeout(function(){window.print()},200)})" }
             } }
         }
@@ -637,7 +851,7 @@ async fn shift_info(st: &AppState, ctx: &Ctx, dev: &Device) -> PosResult<Value> 
 }
 
 async fn shift_status(ctx: Ctx, State(st): State<AppState>, Query(q): Query<ShiftQ>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     let dev = device(&st, &ctx, q.device).await?;
     Ok(Json(shift_info(&st, &ctx, &dev).await?))
 }
@@ -656,14 +870,14 @@ struct ShiftIn {
 }
 
 async fn shift_actor(st: &AppState, ctx: &Ctx, b: &ShiftIn) -> PosResult<(Device, Actor)> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     let dev = device(st, ctx, b.device_id).await?;
     let a = actor(st, ctx, b.pin.as_deref(), dev.store_id).await?;
     if !a.can("pos_shift") {
-        return Err(forbidden(&format!("{} can't manage shifts.", a.name)));
+        return Err(forbidden(tf("{} can't manage shifts.", &[&a.name])));
     }
     if b.amount < 0 {
-        return Err(err("Amounts can't be negative."));
+        return Err(err(t("Amounts can't be negative.")));
     }
     Ok((dev, a))
 }
@@ -671,7 +885,7 @@ async fn shift_actor(st: &AppState, ctx: &Ctx, b: &ShiftIn) -> PosResult<(Device
 async fn shift_open(ctx: Ctx, State(st): State<AppState>, Json(b): Json<ShiftIn>) -> PosResult<Json<Value>> {
     let (dev, a) = shift_actor(&st, &ctx, &b).await?;
     if shift_info(&st, &ctx, &dev).await?["open"] == true {
-        return Err(err("A shift is already open on this device."));
+        return Err(err(t("A shift is already open on this device.")));
     }
     sqlx::query("INSERT INTO shifts (business_id, store_id, device_id, opened_by, opened_at, starting_cash) VALUES (?,?,?,?,?,?)")
         .bind(ctx.business_id)
@@ -688,12 +902,12 @@ async fn shift_open(ctx: Ctx, State(st): State<AppState>, Json(b): Json<ShiftIn>
 async fn shift_move(ctx: Ctx, State(st): State<AppState>, Json(b): Json<ShiftIn>) -> PosResult<Json<Value>> {
     let (dev, a) = shift_actor(&st, &ctx, &b).await?;
     let info = shift_info(&st, &ctx, &dev).await?;
-    let Some(sid) = info["id"].as_i64() else { return Err(err("Open a shift first.")) };
+    let Some(sid) = info["id"].as_i64() else { return Err(err(t("Open a shift first."))) };
     if b.kind != "pay_in" && b.kind != "pay_out" {
-        return Err(err("Choose pay in or pay out."));
+        return Err(err(t("Choose pay in or pay out.")));
     }
     if b.amount <= 0 {
-        return Err(err("Enter an amount above zero."));
+        return Err(err(t("Enter an amount above zero.")));
     }
     sqlx::query("INSERT INTO shift_cash_moves (shift_id, kind, amount, comment, employee_id, created_at) VALUES (?,?,?,?,?,?)")
         .bind(sid)
@@ -710,7 +924,7 @@ async fn shift_move(ctx: Ctx, State(st): State<AppState>, Json(b): Json<ShiftIn>
 async fn shift_close(ctx: Ctx, State(st): State<AppState>, Json(b): Json<ShiftIn>) -> PosResult<Json<Value>> {
     let (dev, a) = shift_actor(&st, &ctx, &b).await?;
     let info = shift_info(&st, &ctx, &dev).await?;
-    let Some(sid) = info["id"].as_i64() else { return Err(err("No shift is open.")) };
+    let Some(sid) = info["id"].as_i64() else { return Err(err(t("No shift is open."))) };
     sqlx::query("UPDATE shifts SET closed_at = ?, closed_by = ?, actual_cash = ? WHERE id = ?")
         .bind(timeutil::now())
         .bind(a.id)
@@ -725,13 +939,13 @@ async fn shift_close(ctx: Ctx, State(st): State<AppState>, Json(b): Json<ShiftIn
 // ---------------- time clock ----------------
 
 async fn clock(ctx: Ctx, State(st): State<AppState>, Json(b): Json<PinIn>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     if !ctx.biz.feat_timeclock {
-        return Err(err("The time clock is turned off in Settings → Features."));
+        return Err(err(t("The time clock is turned off in Settings → Features.")));
     }
     let dev = device(&st, &ctx, b.device_id).await?;
     if b.pin.trim().is_empty() {
-        return Err(err("Enter your PIN."));
+        return Err(err(t("Enter your PIN.")));
     }
     let a = actor(&st, &ctx, Some(&b.pin), dev.store_id).await?;
     let now = timeutil::now();
@@ -766,7 +980,7 @@ struct CustQ {
 }
 
 async fn cust_search(ctx: Ctx, State(st): State<AppState>, Query(q): Query<CustQ>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     let like = format!("%{}%", q.q.trim());
     let rows: Vec<(i64, String, String, String, i64, i64)> = sqlx::query_as(
         "SELECT id, name, phone, email, points, visits FROM customers WHERE business_id = ? \
@@ -795,9 +1009,9 @@ struct CustIn {
 }
 
 async fn cust_create(ctx: Ctx, State(st): State<AppState>, Json(b): Json<CustIn>) -> PosResult<Json<Value>> {
-    ctx.require_pos().map_err(|_| forbidden("No POS access."))?;
+    ctx.require_pos().map_err(|_| no_pos())?;
     if b.name.trim().is_empty() {
-        return Err(err("Enter the customer's name."));
+        return Err(err(t("Enter the customer's name.")));
     }
     let id: i64 = sqlx::query_scalar("INSERT INTO customers (business_id, name, phone, email, created_at) VALUES (?,?,?,?,?) RETURNING id")
         .bind(ctx.business_id)
@@ -810,3 +1024,180 @@ async fn cust_create(ctx: Ctx, State(st): State<AppState>, Json(b): Json<CustIn>
     webhooks::fire(&st, ctx.business_id, "customers.updated", json!({ "customer_id": id }));
     Ok(Json(json!({ "id": id, "name": b.name.trim(), "phone": b.phone.trim(), "email": b.email.trim(), "points": 0, "visits": 0 })))
 }
+
+/// Malay translations for this module (see src/i18n.rs).
+pub const MS: crate::i18n::Dict = &[
+    ("Something went wrong. Try again.", "Ada masalah. Cuba lagi."),
+    ("No POS access.", "Tiada akses POS."),
+    ("Unknown POS device.", "Peranti POS tidak dikenali."),
+    ("Wrong PIN.", "PIN salah."),
+    ("Your account is inactive.", "Akaun anda tidak aktif."),
+    ("{} doesn't have POS access.", "{} tiada akses POS."),
+    ("{} can't work in this store.", "{} tidak boleh bekerja di kedai ini."),
+    ("Choose a POS device", "Pilih peranti POS"),
+    ("There are no POS devices.", "Tiada peranti POS."),
+    ("Add one", "Tambah satu"),
+    ("Back office", "Pejabat belakang"),
+    ("Clock in/out", "Masuk/keluar kerja"),
+    ("Switch cashier", "Tukar juruwang"),
+    ("Search or scan barcode", "Cari atau imbas kod bar"),
+    ("+ Customer", "+ Pelanggan"),
+    ("Dining option", "Pilihan makan"),
+    ("Clear", "Kosongkan"),
+    ("Charge", "Caj"),
+    ("Shift", "Syif"),
+    ("{} can't apply restricted discounts.", "{} tidak boleh guna diskaun terhad."),
+    ("Holding sales is turned off in Settings → Features.", "Tahan jualan dimatikan di Tetapan → Ciri-ciri."),
+    ("Give the held sale a name.", "Beri nama jualan yang ditahan."),
+    ("This sale is too large to hold.", "Jualan ini terlalu besar untuk ditahan."),
+    ("That held sale was already closed.", "Jualan yang ditahan itu sudah ditutup."),
+    ("Held sales", "Jualan ditahan"),
+    ("Hold", "Tahan"),
+    ("{} can't issue refunds.", "{} tidak boleh buat bayaran balik."),
+    ("REFUND", "BAYARAN BALIK"),
+    ("CANCELLED", "DIBATALKAN"),
+    ("Cashier", "Juruwang"),
+    ("Subtotal", "Subjumlah"),
+    ("incl.", "termasuk"),
+    ("TOTAL", "JUMLAH"),
+    ("Tip", "Tip"),
+    ("Rounding", "Pembundaran"),
+    ("Paid", "Dibayar"),
+    ("Points earned", "Mata diperoleh"),
+    ("Points used", "Mata digunakan"),
+    ("{} can't manage shifts.", "{} tidak boleh urus syif."),
+    ("Amounts can't be negative.", "Jumlah tidak boleh negatif."),
+    ("A shift is already open on this device.", "Syif sudah dibuka pada peranti ini."),
+    ("Open a shift first.", "Buka syif dahulu."),
+    ("Choose pay in or pay out.", "Pilih masuk tunai atau keluar tunai."),
+    ("Enter an amount above zero.", "Masukkan jumlah lebih daripada sifar."),
+    ("No shift is open.", "Tiada syif dibuka."),
+    ("The time clock is turned off in Settings → Features.", "Jam waktu dimatikan di Tetapan → Ciri-ciri."),
+    ("Enter your PIN.", "Masukkan PIN anda."),
+    ("Enter the customer's name.", "Masukkan nama pelanggan."),
+];
+
+/// Malay translations of the POS script's text (static/pos.js), sent to the browser with the menu data.
+pub const MS_CLIENT: crate::i18n::Dict = &[
+    ("+ Customer", "+ Pelanggan"),
+    ("Actual cash in the drawer", "Tunai sebenar dalam laci"),
+    ("Add", "Tambah"),
+    ("All items", "Semua item"),
+    ("Amount", "Jumlah"),
+    ("Apply", "Guna"),
+    ("CANCELLED", "DIBATALKAN"),
+    ("Cash in the drawer", "Tunai dalam laci"),
+    ("Cash payments", "Bayaran tunai"),
+    ("Cash refunds", "Bayaran balik tunai"),
+    ("Cashier", "Juruwang"),
+    ("Cashier: {}", "Juruwang: {}"),
+    ("Change", "Baki"),
+    ("Change: {}", "Baki: {}"),
+    ("Charge", "Caj"),
+    ("Charge {}", "Caj {}"),
+    ("Choose how many of each item to refund. Money goes back to the original payment types.", "Pilih berapa banyak setiap item untuk dibayar balik. Wang dipulangkan kepada jenis bayaran asal."),
+    ("Clear", "Kosongkan"),
+    ("Clear this sale?", "Kosongkan jualan ini?"),
+    ("Clock in/out", "Masuk/keluar kerja"),
+    ("Clocked in", "Masuk kerja"),
+    ("Clocked out", "Keluar kerja"),
+    ("Close", "Tutup"),
+    ("Close shift", "Tutup syif"),
+    ("Comment", "Komen"),
+    ("Comment (optional)", "Komen (pilihan)"),
+    ("Complete sale", "Selesaikan jualan"),
+    ("Current sale", "Jualan semasa"),
+    ("Custom tip", "Tip lain"),
+    ("Customer", "Pelanggan"),
+    ("Delete held sale “{}”?", "Padam jualan ditahan “{}”?"),
+    ("Discard it", "Buang"),
+    ("Discounts", "Diskaun"),
+    ("Discounts ({})", "Diskaun ({})"),
+    ("Don't use", "Jangan guna"),
+    ("Email", "E-mel"),
+    ("Expected cash", "Tunai dijangka"),
+    ("Expected {}, counted {}, difference {}.", "Dijangka {}, dikira {}, perbezaan {}."),
+    ("From {}", "Dari {}"),
+    ("Held sales", "Jualan ditahan"),
+    ("Held “{}”.", "Ditahan “{}”."),
+    ("Hold", "Tahan"),
+    ("Hold sale", "Tahan jualan"),
+    ("Hold the current sale first?", "Tahan jualan semasa dahulu?"),
+    ("Included tax", "Cukai termasuk"),
+    ("Left to pay: {}", "Baki perlu dibayar: {}"),
+    ("Less", "Kurang"),
+    ("More", "Tambah satu"),
+    ("Name", "Nama"),
+    ("Name, phone, email or code", "Nama, telefon, e-mel atau kod"),
+    ("New customer", "Pelanggan baharu"),
+    ("New sale", "Jualan baharu"),
+    ("No customers found.", "Tiada pelanggan dijumpai."),
+    ("No discounts yet. Add them in the back office under Items → Discounts.", "Belum ada diskaun. Tambahkannya di pejabat belakang di Item → Diskaun."),
+    ("No held sales.", "Tiada jualan ditahan."),
+    ("No item with barcode or SKU {}.", "Tiada item dengan kod bar atau SKU {}."),
+    ("No items match.", "Tiada item sepadan."),
+    ("No items yet. Add items in the back office.", "Belum ada item. Tambah item di pejabat belakang."),
+    ("No receipts.", "Tiada resit."),
+    ("No tip", "Tiada tip"),
+    ("Note", "Nota"),
+    ("OK", "OK"),
+    ("Only {} of {} in stock.", "Hanya {} {} dalam stok."),
+    ("Open shift", "Buka syif"),
+    ("Opened {} by {}", "Dibuka {} oleh {}"),
+    ("Paid", "Dibayar"),
+    ("Paid in", "Tunai masuk"),
+    ("Paid out", "Tunai keluar"),
+    ("Pay in", "Masuk tunai"),
+    ("Pay in / pay out", "Masuk / keluar tunai"),
+    ("Pay out", "Keluar tunai"),
+    ("Phone", "Telefon"),
+    ("Points to earn", "Mata akan diperoleh"),
+    ("Points to use (as money)", "Mata untuk digunakan (sebagai wang)"),
+    ("Price", "Harga"),
+    ("Print", "Cetak"),
+    ("Print receipt", "Cetak resit"),
+    ("Problem", "Masalah"),
+    ("Quantity", "Kuantiti"),
+    ("Receipt", "Resit"),
+    ("Receipt #{}", "Resit #{}"),
+    ("Receipt number", "Nombor resit"),
+    ("Receipts", "Resit"),
+    ("Refund", "Bayaran balik"),
+    ("Refund done", "Bayaran balik selesai"),
+    ("Refunded {} on receipt #{}.", "Dibayar balik {} pada resit #{}."),
+    ("Remove", "Buang"),
+    ("Remove from sale", "Buang dari jualan"),
+    ("Request failed ({})", "Permintaan gagal ({})"),
+    ("Rounding", "Pembundaran"),
+    ("Sale complete", "Jualan selesai"),
+    ("Sale {}", "Jualan {}"),
+    ("Save", "Simpan"),
+    ("Scan a barcode or tap items to add them.", "Imbas kod bar atau ketik item untuk menambahnya."),
+    ("Shift", "Syif"),
+    ("Shift closed", "Syif ditutup"),
+    ("Shift open", "Syif dibuka"),
+    ("Shift opened.", "Syif telah dibuka."),
+    ("Signed out", "Telah log keluar"),
+    ("Starting cash", "Tunai permulaan"),
+    ("Subtotal", "Subjumlah"),
+    ("Switch cashier", "Tukar juruwang"),
+    ("Tax", "Cukai"),
+    ("The sale is empty.", "Jualan kosong."),
+    ("Tip", "Tip"),
+    ("To pay", "Perlu dibayar"),
+    ("Total", "Jumlah"),
+    ("Use", "Guna"),
+    ("Use points", "Guna mata"),
+    ("Variable", "Berubah-ubah"),
+    ("Weight / quantity", "Berat / kuantiti"),
+    ("cancelled", "dibatalkan"),
+    ("e.g. no ice", "cth. tanpa ais"),
+    ("earned {} in points", "memperoleh {} mata"),
+    ("refunded {}", "dibayar balik {}"),
+    ("restricted", "terhad"),
+    ("up to {}", "sehingga {}"),
+    ("{} clocked in at {}.", "{} masuk kerja pada {}."),
+    ("{} clocked out at {} (worked {}).", "{} keluar kerja pada {} (bekerja {})."),
+    ("{} has {} in points.", "{} mempunyai {} mata."),
+    ("{} items in this sale are no longer sold here.", "{} item dalam jualan ini tidak lagi dijual di sini."),
+];

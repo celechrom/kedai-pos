@@ -1,4 +1,4 @@
-# Kedai REST API (v1)
+# Sini Mart REST API (v1)
 
 The API lets other apps read a business's catalog, stock, staff, customers and receipts, and create or
 update customers. It lives under `/api/v1/`, speaks JSON only and never uses cookies.
@@ -512,7 +512,7 @@ One receipt, same shape as a list entry.
 ## Webhooks
 
 Configured in the back office (**Integrations → Webhooks**). For each enabled webhook subscribed to an
-event, Kedai sends `POST <url>` with:
+event, Sini Mart sends `POST <url>` with:
 
 ```json
 { "event": "customers.updated", "created_at": 1795910455, "data": { "id": 4, "name": "Nur Aisyah", "...": "..." } }

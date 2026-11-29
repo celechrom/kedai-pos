@@ -3,8 +3,13 @@
 //! query string.
 //!
 //! Amount rules follow `crate::sales`: receipts store positive amounts, refunds (`kind = 'refund'`) are
-//! subtracted, cancelled receipts are ignored. The SQL aggregation lives in small functions taking a
-//! [`Filter`] so it can be unit tested without HTTP.
+//! subtracted, cancelled receipts are ignored. Money collected on a receipt is total + tip + rounding: net
+//! sales, gross profit and taxes leave tips and cash rounding out, while payment amounts (`receipt_payments`)
+//! include them. The SQL aggregation lives in small functions taking a [`Filter`] so it can be unit tested
+//! without HTTP.
+//!
+//! Five reports (sales summary, by item, by category, by employee, by payment type) have a "Columns" picker:
+//! each employee's hidden columns are kept in `report_columns` and left out of both the table and the CSV.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,8 +19,10 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use chrono::{Duration, NaiveDate};
+use axum_extra::extract::Form;
+use chrono::{Datelike, Duration, NaiveDate};
 use maud::{html, Markup};
+use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::{
@@ -88,6 +95,10 @@ pub struct Totals {
     pub cost: i64,
     /// Σ (tax_added + tax_included) of sales − the same of refunds
     pub taxes: i64,
+    /// Σ sale tip (refunds never carry a tip). Not part of net sales.
+    pub tips: i64,
+    /// Σ sale cash rounding, signed (refunds never carry rounding). Not part of net sales.
+    pub rounding: i64,
     /// Number of sale receipts
     pub sales: i64,
     /// Number of refund receipts
@@ -100,11 +111,13 @@ const TOTALS_COLS: &str = "\
     COALESCE(SUM(CASE WHEN r.kind = 'refund' THEN -r.discount ELSE r.discount END), 0) AS discounts, \
     COALESCE(SUM(CASE WHEN r.kind = 'refund' THEN -r.cost ELSE r.cost END), 0) AS cost, \
     COALESCE(SUM(CASE WHEN r.kind = 'refund' THEN -(r.tax_added + r.tax_included) ELSE r.tax_added + r.tax_included END), 0) AS taxes, \
+    COALESCE(SUM(CASE WHEN r.kind = 'sale' THEN r.tip ELSE 0 END), 0) AS tips, \
+    COALESCE(SUM(CASE WHEN r.kind = 'sale' THEN r.rounding ELSE 0 END), 0) AS rounding, \
     COALESCE(SUM(r.kind = 'sale'), 0) AS sales, \
     COALESCE(SUM(r.kind = 'refund'), 0) AS refund_count";
 
 impl Totals {
-    /// Net sales = gross − refunds − discounts
+    /// Net sales = gross − refunds − discounts (tips and rounding are not sales)
     pub fn net(&self) -> i64 {
         self.gross - self.refunds - self.discounts
     }
@@ -118,6 +131,8 @@ impl Totals {
         self.discounts += o.discounts;
         self.cost += o.cost;
         self.taxes += o.taxes;
+        self.tips += o.tips;
+        self.rounding += o.rounding;
         self.sales += o.sales;
         self.refund_count += o.refund_count;
     }
@@ -152,7 +167,6 @@ pub async fn totals_by_day(db: &SqlitePool, f: &Filter, tz_min: i64) -> anyhow::
 #[derive(Debug, Clone)]
 pub struct Bucket {
     pub start: NaiveDate,
-    pub label: String,
     pub t: Totals,
 }
 
@@ -166,7 +180,7 @@ pub fn buckets(from: NaiveDate, to: NaiveDate, period: &str, days: &[(NaiveDate,
         let s = timeutil::bucket_start(d, period);
         if !index.contains_key(&s) {
             index.insert(s, out.len());
-            out.push(Bucket { start: s, label: timeutil::bucket_label(s, period), t: Totals::default() });
+            out.push(Bucket { start: s, t: Totals::default() });
         }
         d += Duration::days(1);
     }
@@ -204,6 +218,7 @@ pub async fn by_employee(db: &SqlitePool, f: &Filter) -> anyhow::Result<Vec<Empl
 pub struct LineAgg {
     pub name: String,
     pub variant: String,
+    /// The item's category (sales by item), or the category itself (sales by category); None = no category
     pub category: Option<String>,
     /// Quantity on sale receipts
     pub sold: f64,
@@ -245,10 +260,11 @@ pub async fn by_item(db: &SqlitePool, f: &Filter) -> anyhow::Result<Vec<LineAgg>
     Ok(bind_filter!(sqlx::query_as::<_, LineAgg>(&sql), f).fetch_all(db).await?)
 }
 
-/// Per category (lines without a category, or whose category was deleted, go to "No category").
+/// Per category (lines without a category, or whose category was deleted, go to "No category", with
+/// `category` None).
 pub async fn by_category(db: &SqlitePool, f: &Filter) -> anyhow::Result<Vec<LineAgg>> {
     let sql = format!(
-        "SELECT COALESCE(MAX(c.name), 'No category') AS name, '' AS variant, NULL AS category, {LINE_COLS} \
+        "SELECT COALESCE(MAX(c.name), 'No category') AS name, '' AS variant, MAX(c.name) AS category, {LINE_COLS} \
          FROM receipt_lines l JOIN receipts r ON r.id = l.receipt_id \
          LEFT JOIN categories c ON c.id = l.category_id AND c.business_id = r.business_id \
          WHERE {ACTIVE} GROUP BY c.id ORDER BY net DESC, name"
@@ -260,6 +276,7 @@ pub async fn by_category(db: &SqlitePool, f: &Filter) -> anyhow::Result<Vec<Line
 // Payments, modifiers, discounts, taxes
 // ---------------------------------------------------------------------------------------------------------
 
+/// Payment totals per payment type. Amounts are what was collected, so they include tips and cash rounding.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PaymentRow {
     pub name: String,
@@ -439,6 +456,7 @@ pub struct ShiftRow {
     pub closed_by: Option<String>,
     pub starting_cash: i64,
     pub actual_cash: Option<i64>,
+    /// Cash collected on sales: their cash `receipt_payments`, so cash tips and cash rounding are in it
     pub cash_payments: i64,
     pub cash_refunds: i64,
     pub paid_in: i64,
@@ -497,6 +515,233 @@ pub async fn shift_payments(db: &SqlitePool, business_id: i64, shift_id: i64) ->
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Column picker
+// ---------------------------------------------------------------------------------------------------------
+
+/// A report column the user can hide. `key` is what `report_columns.hidden` stores.
+#[derive(Debug, Clone, Copy)]
+pub struct Col {
+    pub key: &'static str,
+    /// On-screen header (English key, translated when shown)
+    pub label: &'static str,
+    /// CSV header (not translated)
+    pub csv: &'static str,
+    /// Right-aligned number column
+    pub num: bool,
+}
+
+const fn num_col(key: &'static str, label: &'static str, csv: &'static str) -> Col {
+    Col { key, label, csv, num: true }
+}
+
+const GROSS: Col = num_col("gross", "Gross sales", "Gross sales");
+const REFUNDS: Col = num_col("refunds", "Refunds", "Refunds");
+const DISCOUNTS: Col = num_col("discounts", "Discounts", "Discounts");
+const NET: Col = num_col("net", "Net sales", "Net sales");
+const COST: Col = num_col("cost", "Cost of goods", "Cost of goods");
+const PROFIT: Col = num_col("profit", "Gross profit", "Gross profit");
+const TIPS: Col = num_col("tips", "Tips", "Tips");
+const SOLD: Col = num_col("sold", "Items sold", "Items sold");
+const REFUNDED: Col = num_col("refunded", "Items refunded", "Items refunded");
+
+pub const SUMMARY_COLS: &[Col] = &[
+    GROSS,
+    REFUNDS,
+    DISCOUNTS,
+    NET,
+    COST,
+    PROFIT,
+    num_col("margin", "Margin", "Margin %"),
+    num_col("taxes", "Taxes", "Taxes"),
+    TIPS,
+    num_col("rounding", "Rounding", "Rounding"),
+];
+pub const ITEM_COLS: &[Col] =
+    &[Col { key: "category", label: "Category", csv: "Category", num: false }, SOLD, REFUNDED, NET, COST, PROFIT];
+pub const CATEGORY_COLS: &[Col] = &[SOLD, REFUNDED, NET, COST, PROFIT];
+pub const EMPLOYEE_COLS: &[Col] = &[
+    GROSS,
+    REFUNDS,
+    DISCOUNTS,
+    NET,
+    num_col("receipts", "Receipts", "Receipts"),
+    num_col("average", "Average sale", "Average sale"),
+    TIPS,
+];
+pub const PAYMENT_COLS: &[Col] = &[
+    num_col("pay_n", "Payment transactions", "Payment transactions"),
+    num_col("pay_amount", "Payment amount", "Payment amount"),
+    num_col("refund_n", "Refund transactions", "Refund transactions"),
+    num_col("refund_amount", "Refund amount", "Refund amount"),
+    num_col("net", "Net amount", "Net amount"),
+];
+
+/// Reports with a column picker: report key (the last segment of its path) and its columns.
+pub const PICKABLE: &[(&str, &[Col])] = &[
+    ("sales", SUMMARY_COLS),
+    ("items", ITEM_COLS),
+    ("categories", CATEGORY_COLS),
+    ("employees", EMPLOYEE_COLS),
+    ("payments", PAYMENT_COLS),
+];
+
+fn pickable(report: &str) -> Option<&'static [Col]> {
+    PICKABLE.iter().find(|(k, _)| *k == report).map(|(_, c)| *c)
+}
+
+/// The column keys an employee hid on one report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hidden(Vec<String>);
+
+impl Hidden {
+    pub fn shows(&self, key: &str) -> bool {
+        !self.0.iter().any(|k| k == key)
+    }
+    fn parse(s: &str) -> Hidden {
+        Hidden(s.split(',').map(str::trim).filter(|k| !k.is_empty()).map(String::from).collect())
+    }
+}
+
+pub async fn hidden_columns(db: &SqlitePool, employee_id: i64, report: &str) -> anyhow::Result<Hidden> {
+    let s: Option<String> = sqlx::query_scalar("SELECT hidden FROM report_columns WHERE employee_id = ? AND report = ?")
+        .bind(employee_id)
+        .bind(report)
+        .fetch_optional(db)
+        .await?;
+    Ok(s.map(|s| Hidden::parse(&s)).unwrap_or_default())
+}
+
+pub async fn save_hidden_columns(db: &SqlitePool, employee_id: i64, report: &str, hidden: &[&str]) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO report_columns (employee_id, report, hidden) VALUES (?, ?, ?) \
+         ON CONFLICT (employee_id, report) DO UPDATE SET hidden = excluded.hidden",
+    )
+    .bind(employee_id)
+    .bind(report)
+    .bind(hidden.join(","))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The columns to hide, given the keys left ticked in the picker (unknown keys are ignored).
+pub fn hidden_from_shown(cols: &[Col], shown: &[String]) -> Vec<&'static str> {
+    cols.iter().filter(|c| !shown.iter().any(|s| s == c.key)).map(|c| c.key).collect()
+}
+
+/// One cell: what the page shows and what the CSV gets.
+#[derive(Debug, Clone)]
+struct Cell {
+    show: String,
+    csv: String,
+}
+
+impl Cell {
+    fn money(ctx: &Ctx, v: i64) -> Cell {
+        Cell { show: ctx.money(v), csv: ctx.amount(v) }
+    }
+    fn text(s: String) -> Cell {
+        Cell { show: s.clone(), csv: s }
+    }
+    fn count(n: i64) -> Cell {
+        Cell::text(n.to_string())
+    }
+    fn qty(q: f64) -> Cell {
+        Cell::text(money::fmt_qty(q))
+    }
+    fn margin(m: Option<f64>) -> Cell {
+        Cell { show: fmt_margin(m), csv: csv_margin(m) }
+    }
+}
+
+/// A table row: its label on screen, its leading CSV cells, and one cell per column of the report, in order.
+struct TableRow {
+    label: String,
+    csv_label: Vec<String>,
+    cells: Vec<Cell>,
+}
+
+fn picked_tds(cols: &[Col], hidden: &Hidden, cells: &[Cell]) -> Markup {
+    html! {
+        @for (c, v) in cols.iter().zip(cells) {
+            @if hidden.shows(c.key) { td.num[c.num] { (v.show) } }
+        }
+    }
+}
+
+fn picked_table(ctx: &Ctx, first: &str, cols: &[Col], hidden: &Hidden, rows: &[TableRow], total: Option<&TableRow>) -> Markup {
+    html! {
+        div.table-wrap {
+            table.data {
+                thead { tr {
+                    th { (first) }
+                    @for c in cols { @if hidden.shows(c.key) { th.num[c.num] { (ctx.t(c.label)) } } }
+                } }
+                tbody { @for r in rows { tr { td { (r.label) } (picked_tds(cols, hidden, &r.cells)) } } }
+                @if let Some(t) = total { tfoot { tr { td { (t.label) } (picked_tds(cols, hidden, &t.cells)) } } }
+            }
+        }
+    }
+}
+
+fn picked_csv(first: &[&str], cols: &[Col], hidden: &Hidden, rows: &[TableRow], total: Option<&TableRow>) -> Vec<Vec<String>> {
+    let mut header = strs(first);
+    header.extend(cols.iter().filter(|c| hidden.shows(c.key)).map(|c| c.csv.to_string()));
+    let mut out = vec![header];
+    for r in rows.iter().chain(total) {
+        let mut line = r.csv_label.clone();
+        line.extend(cols.iter().zip(&r.cells).filter(|(c, _)| hidden.shows(c.key)).map(|(_, v)| v.csv.clone()));
+        out.push(line);
+    }
+    out
+}
+
+/// "Columns" button opening a small form of checkboxes. `back` is the report URL with its filters.
+fn column_picker(ctx: &Ctx, report: &str, cols: &[Col], hidden: &Hidden, back: &str) -> Markup {
+    html! {
+        details style="position:relative" {
+            summary.btn style="list-style:none" { (ctx.t("Columns")) }
+            form.card method="post" action="/reports/columns"
+                style="position:absolute;right:0;z-index:20;min-width:15rem;margin:6px 0 0;display:grid;gap:8px" {
+                input type="hidden" name="report" value=(report);
+                input type="hidden" name="back" value=(back);
+                strong { (ctx.t("Show these columns")) }
+                @for c in cols {
+                    label.check { input type="checkbox" name="show" value=(c.key) checked[hidden.shows(c.key)]; (ctx.t(c.label)) }
+                }
+                div.form-actions { button.btn.primary.small type="submit" { (ctx.t("Save")) } }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ColumnsForm {
+    report: String,
+    #[serde(default)]
+    show: Vec<String>,
+    #[serde(default)]
+    back: String,
+}
+
+async fn columns_save(ctx: Ctx, State(st): State<AppState>, Form(f): Form<ColumnsForm>) -> AppResult<Redirect> {
+    ctx.require("reports")?;
+    let cols = pickable(&f.report).ok_or(AppError::NotFound)?;
+    let hidden = hidden_from_shown(cols, &f.show);
+    if hidden.len() == cols.len() {
+        return Err(bad(ctx.t("Keep at least one column.")));
+    }
+    save_hidden_columns(&st.db, ctx.employee_id, &f.report, &hidden).await?;
+    // Only go back to a report page of this app.
+    let back = if f.back.starts_with(&format!("/reports/{}", f.report)) && f.back.bytes().all(|b| b.is_ascii_graphic()) {
+        f.back
+    } else {
+        format!("/reports/{}", f.report)
+    };
+    Ok(Redirect::to(&back))
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------------------------------------
 
@@ -511,7 +756,7 @@ macro_rules! report {
 }
 
 pub fn router() -> Router<AppState> {
-    let r = Router::new().route("/reports", get(index));
+    let r = Router::new().route("/reports", get(index)).route("/reports/columns", post(columns_save));
     let r = report!(r, "/reports/sales", sales_summary);
     let r = report!(r, "/reports/items", items_report);
     let r = report!(r, "/reports/categories", categories_report);
@@ -547,6 +792,7 @@ fn csv_out(name: &str, range: Option<&Range>, rows: &[Vec<String>]) -> Response 
     csv::download(&file, body)
 }
 
+/// KPI tiles; labels are already translated.
 fn kpis(items: &[(&str, String)]) -> Markup {
     html! {
         div.kpis {
@@ -574,64 +820,110 @@ fn or_dash(s: &Option<String>) -> String {
     s.clone().unwrap_or_else(|| "—".into())
 }
 
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+fn month(ctx: &Ctx, d: NaiveDate) -> &'static str {
+    ctx.t(MONTHS[d.month0() as usize])
+}
+
+/// "29 Nov 2026" in the business's language.
+fn fmt_day(ctx: &Ctx, d: NaiveDate) -> String {
+    format!("{:02} {} {}", d.day(), month(ctx, d), d.year())
+}
+
+/// Label of a summary bucket: "Sun 29 Nov", "Week of 23 Nov", "Nov 2026" (translated).
+fn period_label(ctx: &Ctx, d: NaiveDate, period: &str) -> String {
+    if ctx.lang() != "ms" {
+        return timeutil::bucket_label(d, period);
+    }
+    match period {
+        "week" => ctx.tf("Week of {}", &[&format!("{:02} {}", d.day(), month(ctx, d))]),
+        "month" => format!("{} {}", month(ctx, d), d.year()),
+        _ => format!("{} {:02} {}", ctx.t(WEEKDAYS[d.weekday().num_days_from_monday() as usize]), d.day(), month(ctx, d)),
+    }
+}
+
 /// Store/employee lists for the filter bar.
 async fn filter_lists(st: &AppState, business_id: i64) -> AppResult<(Vec<(i64, String)>, Vec<(i64, String)>)> {
     Ok((db::stores(&st.db, business_id).await?, db::employees(&st.db, business_id).await?))
 }
 
-/// Filter bar, then a toolbar with the range and an "Export CSV" link.
+/// Filter bar, then a toolbar with the range, the column picker (if any) and an "Export CSV" link.
+#[allow(clippy::too_many_arguments)]
 fn head(
+    ctx: &Ctx,
     path: &str,
     q: &RangeQuery,
     range: &Range,
     stores: &[(i64, String)],
     emps: Option<&[(i64, String)]>,
     with_period: bool,
+    picker: Option<Markup>,
 ) -> Markup {
     let csv_href = format!("{path}.csv{}", ui::range_qs(q, range));
     html! {
         (ui::range_filter(path, q, range, stores, emps, with_period))
         div.toolbar {
-            span.muted { (range.from.format("%d %b %Y").to_string()) " – " (range.to.format("%d %b %Y").to_string()) }
+            span.muted { (fmt_day(ctx, range.from)) " – " (fmt_day(ctx, range.to)) }
             span.spacer {}
-            a.btn href=(csv_href) { "Export CSV" }
+            @if let Some(p) = picker { (p) }
+            a.btn href=(csv_href) { (ctx.t("Export CSV")) }
         }
     }
 }
 
+/// Picker for one of the `PICKABLE` reports, returning to `path` with the current filters.
+fn picker_for(ctx: &Ctx, report: &str, cols: &[Col], hidden: &Hidden, q: &RangeQuery, range: &Range) -> Markup {
+    let back = format!("/reports/{report}{}", ui::range_qs(q, range));
+    column_picker(ctx, report, cols, hidden, &back)
+}
+
 // ---------- 1. Sales summary ----------
 
-fn summary_cells(ctx: &Ctx, label: String, t: &Totals) -> Vec<String> {
+fn summary_cells(ctx: &Ctx, t: &Totals) -> Vec<Cell> {
     vec![
-        label,
-        ctx.amount(t.gross),
-        ctx.amount(t.refunds),
-        ctx.amount(t.discounts),
-        ctx.amount(t.net()),
-        ctx.amount(t.cost),
-        ctx.amount(t.profit()),
-        csv_margin(margin(t.profit(), t.net())),
-        ctx.amount(t.taxes),
+        Cell::money(ctx, t.gross),
+        Cell::money(ctx, t.refunds),
+        Cell::money(ctx, t.discounts),
+        Cell::money(ctx, t.net()),
+        Cell::money(ctx, t.cost),
+        Cell::money(ctx, t.profit()),
+        Cell::margin(margin(t.profit(), t.net())),
+        Cell::money(ctx, t.taxes),
+        Cell::money(ctx, t.tips),
+        Cell::money(ctx, t.rounding),
     ]
 }
 
-fn summary_tds(ctx: &Ctx, t: &Totals) -> Markup {
-    html! {
-        td.num { (ctx.money(t.gross)) }
-        td.num { (ctx.money(t.refunds)) }
-        td.num { (ctx.money(t.discounts)) }
-        td.num { (ctx.money(t.net())) }
-        td.num { (ctx.money(t.cost)) }
-        td.num { (ctx.money(t.profit())) }
-        td.num { (fmt_margin(margin(t.profit(), t.net()))) }
-        td.num { (ctx.money(t.taxes)) }
-    }
+fn summary_rows(ctx: &Ctx, period: &str, bs: &[Bucket], total: &Totals) -> (Vec<TableRow>, TableRow) {
+    let rows = bs
+        .iter()
+        .map(|b| TableRow {
+            label: period_label(ctx, b.start, period),
+            csv_label: vec![b.start.format("%Y-%m-%d").to_string()],
+            cells: summary_cells(ctx, &b.t),
+        })
+        .collect();
+    let total = TableRow { label: ctx.t("Total").into(), csv_label: strs(&["Total"]), cells: summary_cells(ctx, total) };
+    (rows, total)
+}
+
+fn summary_csv(ctx: &Ctx, bs: &[Bucket], total: &Totals, hidden: &Hidden) -> Vec<Vec<String>> {
+    let (rows, total) = summary_rows(ctx, "day", bs, total);
+    picked_csv(&["Period start"], SUMMARY_COLS, hidden, &rows, Some(&total))
+}
+
+fn summary_table(ctx: &Ctx, period: &str, bs: &[Bucket], total: &Totals, hidden: &Hidden) -> Markup {
+    let (rows, total) = summary_rows(ctx, period, bs, total);
+    picked_table(ctx, ctx.t("Period"), SUMMARY_COLS, hidden, &rows, Some(&total))
 }
 
 async fn sales_summary(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>, as_csv: bool) -> AppResult<Response> {
     ctx.require("reports")?;
     let (f, range) = filter(&ctx, &q);
     let period = q.period();
+    let hidden = hidden_columns(&st.db, ctx.employee_id, "sales").await?;
     let days = totals_by_day(&st.db, &f, ctx.tz()).await?;
     let bs = buckets(range.from, range.to, period, &days);
     let mut total = Totals::default();
@@ -639,144 +931,141 @@ async fn sales_summary(ctx: Ctx, State(st): State<AppState>, Query(q): Query<Ran
         total.add(&b.t);
     }
     if as_csv {
-        let mut rows = vec![strs(&[
-            "Period start", "Gross sales", "Refunds", "Discounts", "Net sales", "Cost of goods", "Gross profit", "Margin %", "Taxes",
-        ])];
-        for b in &bs {
-            rows.push(summary_cells(&ctx, b.start.format("%Y-%m-%d").to_string(), &b.t));
-        }
-        rows.push(summary_cells(&ctx, "Total".into(), &total));
-        return Ok(csv_out("sales-summary", Some(&range), &rows));
+        return Ok(csv_out("sales-summary", Some(&range), &summary_csv(&ctx, &bs, &total, &hidden)));
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
     let max = bs.iter().map(|b| b.t.net()).max().unwrap_or(0).max(1);
+    let chart_title = match period {
+        "week" => ctx.t("Net sales by week"),
+        "month" => ctx.t("Net sales by month"),
+        _ => ctx.t("Net sales by day"),
+    };
+    let picker = picker_for(&ctx, "sales", SUMMARY_COLS, &hidden, &q, &range);
     let body = html! {
-        (head("/reports/sales", &q, &range, &stores, Some(&emps), true))
+        (head(&ctx, "/reports/sales", &q, &range, &stores, Some(&emps), true, Some(picker)))
         (kpis(&[
-            ("Gross sales", ctx.money(total.gross)),
-            ("Refunds", ctx.money(total.refunds)),
-            ("Discounts", ctx.money(total.discounts)),
-            ("Net sales", ctx.money(total.net())),
-            ("Gross profit", ctx.money(total.profit())),
+            (ctx.t("Gross sales"), ctx.money(total.gross)),
+            (ctx.t("Refunds"), ctx.money(total.refunds)),
+            (ctx.t("Discounts"), ctx.money(total.discounts)),
+            (ctx.t("Net sales"), ctx.money(total.net())),
+            (ctx.t("Gross profit"), ctx.money(total.profit())),
+            (ctx.t("Tips"), ctx.money(total.tips)),
         ]))
         div.card {
-            h2 { "Net sales by " (period) }
+            h2 { (chart_title) }
             div.bars {
                 @for b in &bs {
                     @let pct = (b.t.net().max(0) as f64) * 100.0 / max as f64;
-                    div.bar style=(format!("height:{pct:.1}%")) title=(format!("{}: {}", b.label, ctx.money(b.t.net()))) {}
+                    @let label = period_label(&ctx, b.start, period);
+                    div.bar style=(format!("height:{pct:.1}%")) title=(format!("{label}: {}", ctx.money(b.t.net()))) {}
                 }
             }
             div.bars-labels {
-                @for b in &bs { span title=(b.label) { (b.label) } }
+                @for b in &bs { @let label = period_label(&ctx, b.start, period); span title=(label) { (label) } }
             }
         }
-        div.table-wrap {
-            table.data {
-                thead { tr {
-                    th { "Period" } th.num { "Gross sales" } th.num { "Refunds" } th.num { "Discounts" } th.num { "Net sales" }
-                    th.num { "Cost of goods" } th.num { "Gross profit" } th.num { "Margin" } th.num { "Taxes" }
-                } }
-                tbody {
-                    @for b in &bs { tr { td { (b.label) } (summary_tds(&ctx, &b.t)) } }
-                }
-                tfoot { tr { td { "Total" } (summary_tds(&ctx, &total)) } }
-            }
-        }
+        (summary_table(&ctx, period, &bs, &total, &hidden))
+        p.muted { (ctx.t("Net sales, gross profit and taxes don't include tips or cash rounding.")) }
     };
-    Ok(ui::page(&ctx, "Sales summary", "/reports/sales", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Sales summary"), "/reports/sales", body).into_response())
 }
 
 // ---------- 2 & 3. Sales by item / category ----------
 
-fn line_table(ctx: &Ctx, first: &str, rows: &[LineAgg], with_category: bool) -> Markup {
-    let mut total = LineAgg { name: String::new(), variant: String::new(), category: None, sold: 0.0, refunded: 0.0, net: 0, cost: 0 };
+/// Rows of sales by item (`items`) or by category, plus the total row.
+fn line_rows(ctx: &Ctx, rows: &[LineAgg], items: bool) -> (Vec<TableRow>, TableRow) {
+    let no_category = ctx.t("No category");
+    let cells = |category: Option<Cell>, sold: f64, refunded: f64, net: i64, cost: i64| {
+        let mut v: Vec<Cell> = category.into_iter().collect();
+        v.extend([
+            Cell::qty(sold),
+            Cell::qty(refunded),
+            Cell::money(ctx, net),
+            Cell::money(ctx, cost),
+            Cell::money(ctx, net - cost),
+        ]);
+        v
+    };
+    let mut out = Vec::new();
+    let (mut sold, mut refunded, mut net, mut cost) = (0.0, 0.0, 0, 0);
     for r in rows {
-        total.sold += r.sold;
-        total.refunded += r.refunded;
-        total.net += r.net;
-        total.cost += r.cost;
-    }
-    html! {
-        div.table-wrap {
-            table.data {
-                thead { tr {
-                    th { (first) }
-                    @if with_category { th { "Category" } }
-                    th.num { "Items sold" } th.num { "Items refunded" } th.num { "Net sales" } th.num { "Cost of goods" } th.num { "Gross profit" }
-                } }
-                tbody {
-                    @for r in rows {
-                        tr {
-                            td { (r.label()) }
-                            @if with_category { td { (r.category.clone().unwrap_or_else(|| "No category".into())) } }
-                            td.num { (money::fmt_qty(r.sold)) }
-                            td.num { (money::fmt_qty(r.refunded)) }
-                            td.num { (ctx.money(r.net)) }
-                            td.num { (ctx.money(r.cost)) }
-                            td.num { (ctx.money(r.profit())) }
-                        }
-                    }
-                }
-                tfoot { tr {
-                    td { "Total" }
-                    @if with_category { td {} }
-                    td.num { (money::fmt_qty(total.sold)) }
-                    td.num { (money::fmt_qty(total.refunded)) }
-                    td.num { (ctx.money(total.net)) }
-                    td.num { (ctx.money(total.cost)) }
-                    td.num { (ctx.money(total.profit())) }
-                } }
+        sold += r.sold;
+        refunded += r.refunded;
+        net += r.net;
+        cost += r.cost;
+        out.push(if items {
+            let category = Cell {
+                show: r.category.clone().unwrap_or_else(|| no_category.into()),
+                csv: r.category.clone().unwrap_or_default(),
+            };
+            TableRow {
+                label: r.label(),
+                csv_label: vec![r.name.clone(), r.variant.clone()],
+                cells: cells(Some(category), r.sold, r.refunded, r.net, r.cost),
             }
-        }
+        } else {
+            TableRow {
+                label: r.category.clone().unwrap_or_else(|| no_category.into()),
+                csv_label: vec![r.name.clone()],
+                cells: cells(None, r.sold, r.refunded, r.net, r.cost),
+            }
+        });
+    }
+    let total = TableRow {
+        label: ctx.t("Total").into(),
+        csv_label: if items { strs(&["Total", ""]) } else { strs(&["Total"]) },
+        cells: cells(items.then(|| Cell::text(String::new())), sold, refunded, net, cost),
+    };
+    (out, total)
+}
+
+fn line_cols(items: bool) -> &'static [Col] {
+    if items {
+        ITEM_COLS
+    } else {
+        CATEGORY_COLS
     }
 }
 
-fn line_csv(ctx: &Ctx, rows: &[LineAgg], with_category: bool) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let mut header = if with_category { strs(&["Item", "Variant", "Category"]) } else { strs(&["Category"]) };
-    header.extend(strs(&["Items sold", "Items refunded", "Net sales", "Cost of goods", "Gross profit"]));
-    out.push(header);
-    for r in rows {
-        let mut row =
-            if with_category { vec![r.name.clone(), r.variant.clone(), r.category.clone().unwrap_or_default()] } else { vec![r.name.clone()] };
-        row.extend([
-            money::fmt_qty(r.sold),
-            money::fmt_qty(r.refunded),
-            ctx.amount(r.net),
-            ctx.amount(r.cost),
-            ctx.amount(r.profit()),
-        ]);
-        out.push(row);
-    }
-    out
+fn line_table(ctx: &Ctx, rows: &[LineAgg], items: bool, hidden: &Hidden) -> Markup {
+    let (rows, total) = line_rows(ctx, rows, items);
+    let first = if items { ctx.t("Item") } else { ctx.t("Category") };
+    picked_table(ctx, first, line_cols(items), hidden, &rows, Some(&total))
+}
+
+fn line_csv(ctx: &Ctx, rows: &[LineAgg], items: bool, hidden: &Hidden) -> Vec<Vec<String>> {
+    let (rows, _) = line_rows(ctx, rows, items);
+    let first: &[&str] = if items { &["Item", "Variant"] } else { &["Category"] };
+    picked_csv(first, line_cols(items), hidden, &rows, None)
 }
 
 async fn items_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>, as_csv: bool) -> AppResult<Response> {
     ctx.require("reports")?;
     let (f, range) = filter(&ctx, &q);
+    let hidden = hidden_columns(&st.db, ctx.employee_id, "items").await?;
     let rows = by_item(&st.db, &f).await?;
     if as_csv {
-        return Ok(csv_out("sales-by-item", Some(&range), &line_csv(&ctx, &rows, true)));
+        return Ok(csv_out("sales-by-item", Some(&range), &line_csv(&ctx, &rows, true, &hidden)));
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
     let net_total: i64 = rows.iter().map(|r| r.net).sum();
     let top: Vec<&LineAgg> = rows.iter().filter(|r| r.net > 0).take(5).collect();
+    let picker = picker_for(&ctx, "items", ITEM_COLS, &hidden, &q, &range);
     let body = html! {
-        (head("/reports/items", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/items", &q, &range, &stores, Some(&emps), false, Some(picker)))
         @if rows.is_empty() {
-            (ui::empty("No items were sold in this period.", None))
+            (ui::empty(ctx.t("No items were sold in this period."), None))
         } @else {
             (kpis(&[
-                ("Items sold", money::fmt_qty(rows.iter().map(|r| r.sold).sum())),
-                ("Net sales", ctx.money(net_total)),
-                ("Gross profit", ctx.money(rows.iter().map(|r| r.profit()).sum())),
+                (ctx.t("Items sold"), money::fmt_qty(rows.iter().map(|r| r.sold).sum())),
+                (ctx.t("Net sales"), ctx.money(net_total)),
+                (ctx.t("Gross profit"), ctx.money(rows.iter().map(|r| r.profit()).sum())),
             ]))
             @if !top.is_empty() {
                 div.card {
-                    h2 { "Top 5 items" }
+                    h2 { (ctx.t("Top 5 items")) }
                     table.data {
-                        thead { tr { th { "#" } th { "Item" } th.num { "Net sales" } th.num { "Share" } } }
+                        thead { tr { th { "#" } th { (ctx.t("Item")) } th.num { (ctx.t("Net sales")) } th.num { (ctx.t("Share")) } } }
                         tbody {
                             @for (i, r) in top.iter().enumerate() {
                                 tr {
@@ -790,29 +1079,31 @@ async fn items_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<Rang
                     }
                 }
             }
-            (line_table(&ctx, "Item", &rows, true))
+            (line_table(&ctx, &rows, true, &hidden))
         }
     };
-    Ok(ui::page(&ctx, "Sales by item", "/reports/items", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Sales by item"), "/reports/items", body).into_response())
 }
 
 async fn categories_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>, as_csv: bool) -> AppResult<Response> {
     ctx.require("reports")?;
     let (f, range) = filter(&ctx, &q);
+    let hidden = hidden_columns(&st.db, ctx.employee_id, "categories").await?;
     let rows = by_category(&st.db, &f).await?;
     if as_csv {
-        return Ok(csv_out("sales-by-category", Some(&range), &line_csv(&ctx, &rows, false)));
+        return Ok(csv_out("sales-by-category", Some(&range), &line_csv(&ctx, &rows, false, &hidden)));
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
+    let picker = picker_for(&ctx, "categories", CATEGORY_COLS, &hidden, &q, &range);
     let body = html! {
-        (head("/reports/categories", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/categories", &q, &range, &stores, Some(&emps), false, Some(picker)))
         @if rows.is_empty() {
-            (ui::empty("No items were sold in this period.", None))
+            (ui::empty(ctx.t("No items were sold in this period."), None))
         } @else {
-            (line_table(&ctx, "Category", &rows, false))
+            (line_table(&ctx, &rows, false, &hidden))
         }
     };
-    Ok(ui::page(&ctx, "Sales by category", "/reports/categories", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Sales by category"), "/reports/categories", body).into_response())
 }
 
 // ---------- 4. Sales by employee ----------
@@ -825,62 +1116,51 @@ fn average_sale(t: &Totals) -> i64 {
     }
 }
 
+fn employee_cells(ctx: &Ctx, t: &Totals) -> Vec<Cell> {
+    vec![
+        Cell::money(ctx, t.gross),
+        Cell::money(ctx, t.refunds),
+        Cell::money(ctx, t.discounts),
+        Cell::money(ctx, t.net()),
+        Cell::count(t.sales),
+        Cell::money(ctx, average_sale(t)),
+        Cell::money(ctx, t.tips),
+    ]
+}
+
 async fn employees_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>, as_csv: bool) -> AppResult<Response> {
     ctx.require("reports")?;
     let (f, range) = filter(&ctx, &q);
+    let hidden = hidden_columns(&st.db, ctx.employee_id, "employees").await?;
     let rows = by_employee(&st.db, &f).await?;
     let mut total = Totals::default();
     for r in &rows {
         total.add(&r.t);
     }
-    let cells = |name: String, t: &Totals| {
-        vec![
-            name,
-            ctx.amount(t.gross),
-            ctx.amount(t.refunds),
-            ctx.amount(t.discounts),
-            ctx.amount(t.net()),
-            t.sales.to_string(),
-            ctx.amount(average_sale(t)),
-        ]
-    };
+    let table_rows: Vec<TableRow> = rows
+        .iter()
+        .map(|r| TableRow {
+            label: or_dash(&r.name),
+            csv_label: vec![or_dash(&r.name)],
+            cells: employee_cells(&ctx, &r.t),
+        })
+        .collect();
+    let total_row = TableRow { label: ctx.t("Total").into(), csv_label: strs(&["Total"]), cells: employee_cells(&ctx, &total) };
     if as_csv {
-        let mut out = vec![strs(&["Employee", "Gross sales", "Refunds", "Discounts", "Net sales", "Receipts", "Average sale"])];
-        for r in &rows {
-            out.push(cells(or_dash(&r.name), &r.t));
-        }
-        out.push(cells("Total".into(), &total));
+        let out = picked_csv(&["Employee"], EMPLOYEE_COLS, &hidden, &table_rows, Some(&total_row));
         return Ok(csv_out("sales-by-employee", Some(&range), &out));
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
-    let tds = |t: &Totals| {
-        html! {
-            td.num { (ctx.money(t.gross)) }
-            td.num { (ctx.money(t.refunds)) }
-            td.num { (ctx.money(t.discounts)) }
-            td.num { (ctx.money(t.net())) }
-            td.num { (t.sales) }
-            td.num { (ctx.money(average_sale(t))) }
-        }
-    };
+    let picker = picker_for(&ctx, "employees", EMPLOYEE_COLS, &hidden, &q, &range);
     let body = html! {
-        (head("/reports/employees", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/employees", &q, &range, &stores, Some(&emps), false, Some(picker)))
         @if rows.is_empty() {
-            (ui::empty("No sales in this period.", None))
+            (ui::empty(ctx.t("No sales in this period."), None))
         } @else {
-            div.table-wrap {
-                table.data {
-                    thead { tr {
-                        th { "Employee" } th.num { "Gross sales" } th.num { "Refunds" } th.num { "Discounts" }
-                        th.num { "Net sales" } th.num { "Receipts" } th.num { "Average sale" }
-                    } }
-                    tbody { @for r in &rows { tr { td { (or_dash(&r.name)) } (tds(&r.t)) } } }
-                    tfoot { tr { td { "Total" } (tds(&total)) } }
-                }
-            }
+            (picked_table(&ctx, ctx.t("Employee"), EMPLOYEE_COLS, &hidden, &table_rows, Some(&total_row)))
         }
     };
-    Ok(ui::page(&ctx, "Sales by employee", "/reports/employees", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Sales by employee"), "/reports/employees", body).into_response())
 }
 
 // ---------- 5. Sales by payment type ----------
@@ -896,68 +1176,57 @@ fn payment_total(rows: &[PaymentRow]) -> PaymentRow {
     t
 }
 
-fn payment_table(ctx: &Ctx, rows: &[PaymentRow]) -> Markup {
-    let total = payment_total(rows);
-    let tds = |r: &PaymentRow| {
-        html! {
-            td.num { (r.pay_n) }
-            td.num { (ctx.money(r.pay_amount)) }
-            td.num { (r.refund_n) }
-            td.num { (ctx.money(r.refund_amount)) }
-            td.num { (ctx.money(r.net())) }
-        }
+fn payment_rows(ctx: &Ctx, rows: &[PaymentRow]) -> (Vec<TableRow>, TableRow) {
+    let row = |label: String, csv_label: String, r: &PaymentRow| TableRow {
+        label,
+        csv_label: vec![csv_label],
+        cells: vec![
+            Cell::count(r.pay_n),
+            Cell::money(ctx, r.pay_amount),
+            Cell::count(r.refund_n),
+            Cell::money(ctx, r.refund_amount),
+            Cell::money(ctx, r.net()),
+        ],
     };
-    html! {
-        div.table-wrap {
-            table.data {
-                thead { tr {
-                    th { "Payment type" } th.num { "Payment transactions" } th.num { "Payment amount" }
-                    th.num { "Refund transactions" } th.num { "Refund amount" } th.num { "Net amount" }
-                } }
-                tbody { @for r in rows { tr { td { (r.name) } (tds(r)) } } }
-                tfoot { tr { td { "Total" } (tds(&total)) } }
-            }
-        }
-    }
+    let out = rows.iter().map(|r| row(r.name.clone(), r.name.clone(), r)).collect();
+    let total = row(ctx.t("Total").into(), "Total".into(), &payment_total(rows));
+    (out, total)
+}
+
+fn payment_table(ctx: &Ctx, rows: &[PaymentRow], hidden: &Hidden) -> Markup {
+    let (rows, total) = payment_rows(ctx, rows);
+    picked_table(ctx, ctx.t("Payment type"), PAYMENT_COLS, hidden, &rows, Some(&total))
 }
 
 async fn payments_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>, as_csv: bool) -> AppResult<Response> {
     ctx.require("reports")?;
     let (f, range) = filter(&ctx, &q);
+    let hidden = hidden_columns(&st.db, ctx.employee_id, "payments").await?;
     let rows = by_payment_type(&st.db, &f).await?;
     if as_csv {
-        let mut out = vec![strs(&[
-            "Payment type", "Payment transactions", "Payment amount", "Refund transactions", "Refund amount", "Net amount",
-        ])];
-        for r in rows.iter().chain(std::iter::once(&payment_total(&rows))) {
-            out.push(vec![
-                r.name.clone(),
-                r.pay_n.to_string(),
-                ctx.amount(r.pay_amount),
-                r.refund_n.to_string(),
-                ctx.amount(r.refund_amount),
-                ctx.amount(r.net()),
-            ]);
-        }
+        let (table_rows, total) = payment_rows(&ctx, &rows);
+        let out = picked_csv(&["Payment type"], PAYMENT_COLS, &hidden, &table_rows, Some(&total));
         return Ok(csv_out("sales-by-payment-type", Some(&range), &out));
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
+    let picker = picker_for(&ctx, "payments", PAYMENT_COLS, &hidden, &q, &range);
     let body = html! {
-        (head("/reports/payments", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/payments", &q, &range, &stores, Some(&emps), false, Some(picker)))
         @if rows.is_empty() {
-            (ui::empty("No payments in this period.", None))
+            (ui::empty(ctx.t("No payments in this period."), None))
         } @else {
-            (payment_table(&ctx, &rows))
+            (payment_table(&ctx, &rows, &hidden))
+            p.muted { (ctx.t("Payment amounts are what was collected, so they include tips and cash rounding.")) }
         }
     };
-    Ok(ui::page(&ctx, "Sales by payment type", "/reports/payments", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Sales by payment type"), "/reports/payments", body).into_response())
 }
 
 // ---------- 6. Receipts ----------
 
-fn kind_badge(kind: &str) -> Markup {
+fn kind_badge(ctx: &Ctx, kind: &str) -> Markup {
     html! {
-        @if kind == "refund" { span.badge.warn { "Refund" } } @else { span.badge.ok { "Sale" } }
+        @if kind == "refund" { span.badge.warn { (ctx.t("Refund")) } } @else { span.badge.ok { (ctx.t("Sale")) } }
     }
 }
 
@@ -991,28 +1260,32 @@ async fn receipts_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<R
     let csv_href = format!("/reports/receipts.csv{}", ui::range_qs(&q, &range));
     let body = html! {
         (ui::range_filter("/reports/receipts", &q, &range, &stores, Some(&emps), false))
-        (kpis(&[("All receipts", all.to_string()), ("Sales", sales_n.to_string()), ("Refunds", refunds_n.to_string())]))
+        (kpis(&[
+            (ctx.t("All receipts"), all.to_string()),
+            (ctx.t("Sales"), sales_n.to_string()),
+            (ctx.t("Refunds"), refunds_n.to_string()),
+        ]))
         div.toolbar {
             form.inline method="get" action="/reports/receipts" {
                 input type="hidden" name="from" value=(range.from_str());
                 input type="hidden" name="to" value=(range.to_str());
                 @if let Some(s) = q.store_id() { input type="hidden" name="store" value=(s); }
                 @if let Some(e) = q.employee_id() { input type="hidden" name="employee" value=(e); }
-                input type="search" name="search" placeholder="Receipt number" value=(q.search());
+                input type="search" name="search" placeholder=(ctx.t("Receipt number")) value=(q.search());
                 " "
-                button.btn type="submit" { "Search" }
+                button.btn type="submit" { (ctx.t("Search")) }
             }
             span.spacer {}
-            a.btn href=(csv_href) { "Export CSV" }
+            a.btn href=(csv_href) { (ctx.t("Export CSV")) }
         }
         @if rows.is_empty() {
-            (ui::empty("No receipts match.", None))
+            (ui::empty(ctx.t("No receipts match."), None))
         } @else {
             div.table-wrap {
                 table.data {
                     thead { tr {
-                        th { "Receipt" } th { "Date" } th { "Store" } th { "Employee" } th { "Customer" } th { "Type" }
-                        th.num { "Total" } th {}
+                        th { (ctx.t("Receipt")) } th { (ctx.t("Date")) } th { (ctx.t("Store")) } th { (ctx.t("Employee")) }
+                        th { (ctx.t("Customer")) } th { (ctx.t("Type")) } th.num { (ctx.t("Total")) } th {}
                     } }
                     tbody {
                         @for r in &rows {
@@ -1022,9 +1295,9 @@ async fn receipts_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<R
                                 td { (or_dash(&r.store)) }
                                 td { (or_dash(&r.employee)) }
                                 td { (or_dash(&r.customer)) }
-                                td { (kind_badge(&r.kind)) }
+                                td { (kind_badge(&ctx, &r.kind)) }
                                 td.num { (ctx.money(r.total)) }
-                                td { @if r.cancelled { span.badge.danger { "Cancelled" } } }
+                                td { @if r.cancelled { span.badge.danger { (ctx.t("Cancelled")) } } }
                             }
                         }
                     }
@@ -1033,7 +1306,7 @@ async fn receipts_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<R
         }
         (ui::pager(&base, page, has_more))
     };
-    Ok(ui::page(&ctx, "Receipts", "/reports/receipts", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Receipts"), "/reports/receipts", body).into_response())
 }
 
 #[derive(sqlx::FromRow)]
@@ -1050,6 +1323,8 @@ struct ReceiptHead {
     tax_added: i64,
     tax_included: i64,
     total: i64,
+    tip: i64,
+    rounding: i64,
     points_earned: i64,
     points_redeemed: i64,
     note: String,
@@ -1084,8 +1359,9 @@ async fn receipt_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64
     ctx.require("reports")?;
     let h: ReceiptHead = sqlx::query_as(
         "SELECT r.id, r.number, r.kind, r.refund_of, o.number AS orig_number, r.created_at, r.gross, r.discount, r.net, \
-           r.tax_added, r.tax_included, r.total, r.points_earned, r.points_redeemed, r.note, r.cancelled, r.shift_id, \
-           s.name AS store, d.name AS device, e.name AS employee, c.name AS customer, dn.name AS dining \
+           r.tax_added, r.tax_included, r.total, r.tip, r.rounding, r.points_earned, r.points_redeemed, r.note, \
+           r.cancelled, r.shift_id, s.name AS store, d.name AS device, e.name AS employee, c.name AS customer, \
+           dn.name AS dining \
          FROM receipts r LEFT JOIN receipts o ON o.id = r.refund_of AND o.business_id = r.business_id \
          LEFT JOIN stores s ON s.id = r.store_id LEFT JOIN pos_devices d ON d.id = r.device_id \
          LEFT JOIN employees e ON e.id = r.employee_id LEFT JOIN customers c ON c.id = r.customer_id \
@@ -1134,63 +1410,65 @@ async fn receipt_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64
     .await?;
 
     let is_refund = h.kind == "refund";
+    let total_label = if is_refund { ctx.t("Refunded") } else { ctx.t("Total") };
     let any_refunded = lines.iter().any(|l| l.refunded_qty > 0.0);
     let body = html! {
         div.toolbar {
-            a.btn href="/reports/receipts" { "← Receipts" }
-            (kind_badge(&h.kind))
-            @if h.cancelled { span.badge.danger { "Cancelled" } }
+            a.btn href="/reports/receipts" { (ctx.t("← Receipts")) }
+            (kind_badge(&ctx, &h.kind))
+            @if h.cancelled { span.badge.danger { (ctx.t("Cancelled")) } }
             span.spacer {}
             @if !h.cancelled && ctx.can("receipts_cancel") {
-                (ui::post_button(&format!("/reports/receipts/{}/cancel", h.id), "Cancel receipt", "danger",
-                    Some("Cancel this receipt? Reports will ignore it, and stock and the customer's points and spend are put back.")))
+                (ui::post_button(&format!("/reports/receipts/{}/cancel", h.id), ctx.t("Cancel receipt"), "danger",
+                    Some(ctx.t("Cancel this receipt? Reports will ignore it, and stock and the customer's points and spend are put back."))))
             }
         }
         (kpis(&[
-            (if is_refund { "Refunded" } else { "Total" }, ctx.money(h.total)),
-            ("Net sales", ctx.money(h.net)),
-            ("Taxes", ctx.money(h.tax_added + h.tax_included)),
-            ("Points earned", h.points_earned.to_string()),
-            ("Points redeemed", h.points_redeemed.to_string()),
+            (total_label, ctx.money(h.total)),
+            (ctx.t("Net sales"), ctx.money(h.net)),
+            (ctx.t("Taxes"), ctx.money(h.tax_added + h.tax_included)),
+            (ctx.t("Points earned"), h.points_earned.to_string()),
+            (ctx.t("Points redeemed"), h.points_redeemed.to_string()),
         ]))
         div.card {
-            h2 { "Details" }
+            h2 { (ctx.t("Details")) }
             div.grid3 {
-                (field("Date", html! { (ctx.dt(h.created_at)) }))
-                (field("Store", html! { (or_dash(&h.store)) }))
-                (field("POS device", html! { (or_dash(&h.device)) }))
-                (field("Employee", html! { (or_dash(&h.employee)) }))
-                (field("Customer", html! { (or_dash(&h.customer)) }))
-                (field("Dining option", html! { (or_dash(&h.dining)) }))
+                (field(ctx.t("Date"), html! { (ctx.dt(h.created_at)) }))
+                (field(ctx.t("Store"), html! { (or_dash(&h.store)) }))
+                (field(ctx.t("POS device"), html! { (or_dash(&h.device)) }))
+                (field(ctx.t("Employee"), html! { (or_dash(&h.employee)) }))
+                (field(ctx.t("Customer"), html! { (or_dash(&h.customer)) }))
+                (field(ctx.t("Dining option"), html! { (or_dash(&h.dining)) }))
                 @if let Some(sid) = h.shift_id {
-                    (field("Shift", html! { a href=(format!("/reports/shifts/{sid}")) { "View shift" } }))
+                    (field(ctx.t("Shift"), html! { a href=(format!("/reports/shifts/{sid}")) { (ctx.t("View shift")) } }))
                 }
                 @if let Some(oid) = h.refund_of {
-                    (field("Refund of", html! {
-                        a href=(format!("/reports/receipts/{oid}")) { "Receipt #" (h.orig_number.clone().unwrap_or_default()) }
+                    (field(ctx.t("Refund of"), html! {
+                        a href=(format!("/reports/receipts/{oid}")) { (ctx.tf("Receipt #{}", &[&h.orig_number.clone().unwrap_or_default()])) }
                     }))
                 }
                 @if !refunds.is_empty() {
-                    (field("Refunds", html! {
+                    (field(ctx.t("Refunds"), html! {
                         @for (rid, num, at, total, cancelled) in &refunds {
                             div {
                                 a href=(format!("/reports/receipts/{rid}")) { "#" (num) }
                                 " · " (ctx.dt(*at)) " · " (ctx.money(*total))
-                                @if *cancelled { " " span.badge.danger { "Cancelled" } }
+                                @if *cancelled { " " span.badge.danger { (ctx.t("Cancelled")) } }
                             }
                         }
                     }))
                 }
             }
-            @if !h.note.is_empty() { p { span.muted { "Note: " } (h.note) } }
+            @if !h.note.is_empty() { p { span.muted { (ctx.t("Note")) ": " } (h.note) } }
         }
         div.card {
-            h2 { "Items" }
+            h2 { (ctx.t("Items")) }
             div.table-wrap {
                 table.data {
                     thead { tr {
-                        th { "Item" } th.num { "Qty" } th.num { "Price" } th.num { "Gross" } th.num { "Discount" } th.num { "Net" }
-                        @if any_refunded { th.num { "Refunded" } }
+                        th { (ctx.t("Item")) } th.num { (ctx.t("Quantity")) } th.num { (ctx.t("Price")) } th.num { (ctx.t("Gross")) }
+                        th.num { (ctx.t("Discount")) } th.num { (ctx.t("Net")) }
+                        @if any_refunded { th.num { (ctx.t("Refunded")) } }
                     } }
                     tbody {
                         @for l in &lines {
@@ -1222,37 +1500,44 @@ async fn receipt_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64
         }
         div.grid2 {
             div.card {
-                h2 { "Totals" }
+                h2 { (ctx.t("Totals")) }
                 table.data {
                     tbody {
-                        tr { td { "Subtotal" } td.num { (ctx.money(h.gross)) } }
+                        tr { td { (ctx.t("Subtotal")) } td.num { (ctx.money(h.gross)) } }
                         @for (name, amt) in &discounts { tr { td { (name) } td.num { "−" (ctx.money(*amt)) } } }
-                        @if h.discount != 0 && discounts.len() != 1 { tr { td { "Discounts" } td.num { "−" (ctx.money(h.discount)) } } }
-                        tr { td { "Net sales" } td.num { (ctx.money(h.net)) } }
+                        @if h.discount != 0 && discounts.len() != 1 { tr { td { (ctx.t("Discounts")) } td.num { "−" (ctx.money(h.discount)) } } }
+                        tr { td { (ctx.t("Net sales")) } td.num { (ctx.money(h.net)) } }
                         @for (name, rate, kind, amt) in &taxes {
                             tr {
-                                td { (name) " " (money::fmt_pct(*rate)) "%" @if kind == "included" { span.muted { " (included)" } } }
+                                td { (name) " " (money::fmt_pct(*rate)) "%" @if kind == "included" { span.muted { " " (ctx.t("(included)")) } } }
                                 td.num { (ctx.money(*amt)) }
                             }
                         }
                     }
-                    tfoot { tr { td { (if is_refund { "Refunded" } else { "Total" }) } td.num { (ctx.money(h.total)) } } }
+                    tfoot {
+                        tr { td { (total_label) } td.num { (ctx.money(h.total)) } }
+                        @if h.tip != 0 { tr { td { (ctx.t("Tip")) } td.num { (ctx.money(h.tip)) } } }
+                        @if h.rounding != 0 { tr { td { (ctx.t("Rounding")) } td.num { (ctx.money(h.rounding)) } } }
+                        @if h.tip != 0 || h.rounding != 0 {
+                            tr { td { (ctx.t("Amount paid")) } td.num { (ctx.money(h.total + h.tip + h.rounding)) } }
+                        }
+                    }
                 }
             }
             div.card {
-                h2 { "Payments" }
+                h2 { (ctx.t("Payments")) }
                 table.data {
                     tbody {
                         @for (name, amt) in &payments { tr { td { (name) } td.num { (ctx.money(*amt)) } } }
-                        @if payments.is_empty() { tr { td.muted colspan="2" { "No payments recorded." } } }
-                        tr { td { "Points earned" } td.num { (h.points_earned) } }
-                        tr { td { "Points redeemed" } td.num { (h.points_redeemed) } }
+                        @if payments.is_empty() { tr { td.muted colspan="2" { (ctx.t("No payments recorded.")) } } }
+                        tr { td { (ctx.t("Points earned")) } td.num { (h.points_earned) } }
+                        tr { td { (ctx.t("Points redeemed")) } td.num { (h.points_redeemed) } }
                     }
                 }
             }
         }
     };
-    Ok(ui::page(&ctx, &format!("Receipt #{}", h.number), "/reports/receipts", body).into_response())
+    Ok(ui::page(&ctx, &ctx.tf("Receipt #{}", &[&h.number]), "/reports/receipts", body).into_response())
 }
 
 async fn receipt_cancel(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Response> {
@@ -1301,14 +1586,15 @@ async fn modifiers_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
     let body = html! {
-        (head("/reports/modifiers", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/modifiers", &q, &range, &stores, Some(&emps), false, None))
         @if rows.is_empty() {
-            (ui::empty("No modifiers were sold in this period.", None))
+            (ui::empty(ctx.t("No modifiers were sold in this period."), None))
         } @else {
             div.table-wrap {
                 table.data {
                     thead { tr {
-                        th { "Modifier" } th { "Option" } th.num { "Quantity sold" } th.num { "Gross sales" } th.num { "Refunds" } th.num { "Net sales" }
+                        th { (ctx.t("Modifier")) } th { (ctx.t("Option")) } th.num { (ctx.t("Quantity sold")) }
+                        th.num { (ctx.t("Gross sales")) } th.num { (ctx.t("Refunds")) } th.num { (ctx.t("Net sales")) }
                     } }
                     tbody {
                         @for r in &rows {
@@ -1323,14 +1609,14 @@ async fn modifiers_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<
                         }
                     }
                     tfoot { tr {
-                        td { "Total" } td {}
+                        td { (ctx.t("Total")) } td {}
                         td.num { (qty) } td.num { (ctx.money(gross)) } td.num { (ctx.money(refunds)) } td.num { (ctx.money(gross - refunds)) }
                     } }
                 }
             }
         }
     };
-    Ok(ui::page(&ctx, "Sales by modifier", "/reports/modifiers", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Sales by modifier"), "/reports/modifiers", body).into_response())
 }
 
 // ---------- 8. Discounts ----------
@@ -1351,22 +1637,22 @@ async fn discounts_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
     let body = html! {
-        (head("/reports/discounts", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/discounts", &q, &range, &stores, Some(&emps), false, None))
         @if rows.is_empty() {
-            (ui::empty("No discounts were applied in this period.", None))
+            (ui::empty(ctx.t("No discounts were applied in this period."), None))
         } @else {
             div.table-wrap {
                 table.data {
-                    thead { tr { th { "Discount" } th.num { "Applied" } th.num { "Amount" } } }
+                    thead { tr { th { (ctx.t("Discount")) } th.num { (ctx.t("Applied")) } th.num { (ctx.t("Amount")) } } }
                     tbody {
                         @for r in &rows { tr { td { (r.name) } td.num { (r.applied) } td.num { (ctx.money(r.amount)) } } }
                     }
-                    tfoot { tr { td { "Total" } td.num { (applied) } td.num { (ctx.money(amount)) } } }
+                    tfoot { tr { td { (ctx.t("Total")) } td.num { (applied) } td.num { (ctx.money(amount)) } } }
                 }
             }
         }
     };
-    Ok(ui::page(&ctx, "Discounts", "/reports/discounts", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Discounts"), "/reports/discounts", body).into_response())
 }
 
 // ---------- 9. Taxes ----------
@@ -1392,39 +1678,42 @@ async fn taxes_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<Rang
     }
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
     let body = html! {
-        (head("/reports/taxes", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/taxes", &q, &range, &stores, Some(&emps), false, None))
         (kpis(&[
-            ("Taxable sales", ctx.money(taxable)),
-            ("Non-taxable sales", ctx.money(net - taxable)),
-            ("Net sales", ctx.money(net)),
-            ("Total taxes", ctx.money(t.taxes)),
+            (ctx.t("Taxable sales"), ctx.money(taxable)),
+            (ctx.t("Non-taxable sales"), ctx.money(net - taxable)),
+            (ctx.t("Net sales"), ctx.money(net)),
+            (ctx.t("Total taxes"), ctx.money(t.taxes)),
         ]))
         @if rows.is_empty() {
-            (ui::empty("No taxes were charged in this period.", None))
+            (ui::empty(ctx.t("No taxes were charged in this period."), None))
         } @else {
             div.table-wrap {
                 table.data {
-                    thead { tr { th { "Tax" } th.num { "Rate" } th { "Type" } th.num { "Taxable sales" } th.num { "Tax amount" } } }
+                    thead { tr {
+                        th { (ctx.t("Tax")) } th.num { (ctx.t("Rate")) } th { (ctx.t("Type")) }
+                        th.num { (ctx.t("Taxable sales")) } th.num { (ctx.t("Tax amount")) }
+                    } }
                     tbody {
                         @for r in &rows {
                             tr {
                                 td { (r.name) }
                                 td.num { (money::fmt_pct(r.rate)) "%" }
-                                td { @if r.kind == "included" { "Included in price" } @else { "Added to price" } }
+                                td { @if r.kind == "included" { (ctx.t("Included in price")) } @else { (ctx.t("Added to price")) } }
                                 td.num { (ctx.money(r.taxable)) }
                                 td.num { (ctx.money(r.amount)) }
                             }
                         }
                     }
                     tfoot { tr {
-                        td { "Total" } td {} td {} td {}
+                        td { (ctx.t("Total")) } td {} td {} td {}
                         td.num { (ctx.money(rows.iter().map(|r| r.amount).sum::<i64>())) }
                     } }
                 }
             }
         }
     };
-    Ok(ui::page(&ctx, "Taxes", "/reports/taxes", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Taxes"), "/reports/taxes", body).into_response())
 }
 
 // ---------- 10. Shifts ----------
@@ -1474,15 +1763,15 @@ async fn shifts_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<Ran
     let (stores, emps) = filter_lists(&st, ctx.business_id).await?;
     let base = format!("/reports/shifts{}", ui::range_qs(&q, &range));
     let body = html! {
-        (head("/reports/shifts", &q, &range, &stores, Some(&emps), false))
+        (head(&ctx, "/reports/shifts", &q, &range, &stores, Some(&emps), false, None))
         @if rows.is_empty() {
-            (ui::empty("No shifts in this period.", None))
+            (ui::empty(ctx.t("No shifts in this period."), None))
         } @else {
             div.table-wrap {
                 table.data {
                     thead { tr {
-                        th { "Store" } th { "POS device" } th { "Opened" } th { "Closed" }
-                        th.num { "Expected cash" } th.num { "Actual cash" } th.num { "Difference" }
+                        th { (ctx.t("Store")) } th { (ctx.t("POS device")) } th { (ctx.t("Opened")) } th { (ctx.t("Closed")) }
+                        th.num { (ctx.t("Expected cash")) } th.num { (ctx.t("Actual cash")) } th.num { (ctx.t("Difference")) }
                     } }
                     tbody {
                         @for s in &rows {
@@ -1497,7 +1786,7 @@ async fn shifts_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<Ran
                                     @if let Some(c) = s.closed_at {
                                         (ctx.dt(c)) div.muted { (or_dash(&s.closed_by)) }
                                     } @else {
-                                        span.badge.accent { "Open" }
+                                        span.badge.accent { (ctx.t("Open")) }
                                     }
                                 }
                                 td.num { (ctx.money(s.expected())) }
@@ -1517,7 +1806,7 @@ async fn shifts_report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<Ran
         }
         (ui::pager(&base, page, has_more))
     };
-    Ok(ui::page(&ctx, "Shifts", "/reports/shifts", body).into_response())
+    Ok(ui::page(&ctx, ctx.t("Shifts"), "/reports/shifts", body).into_response())
 }
 
 async fn shift_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Response> {
@@ -1537,19 +1826,22 @@ async fn shift_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Strin
     .bind(id)
     .fetch_all(&st.db)
     .await?;
-    let drawer: Vec<(&str, i64)> = vec![
+    // (English label = CSV text and translation key, amount)
+    let drawer: Vec<(&'static str, i64)> = vec![
         ("Starting cash", s.starting_cash),
         ("Cash payments", s.cash_payments),
         ("Cash refunds", -s.cash_refunds),
         ("Paid in", s.paid_in),
         ("Paid out", -s.paid_out),
     ];
-    let sales_rows: Vec<(&str, i64)> = vec![
+    let sales_rows: Vec<(&'static str, i64)> = vec![
         ("Gross sales", t.gross),
         ("Refunds", -t.refunds),
         ("Discounts", -t.discounts),
         ("Net sales", t.net()),
         ("Taxes", t.taxes),
+        ("Tips", t.tips),
+        ("Rounding", t.rounding),
     ];
     if as_csv {
         let mut out = vec![strs(&["Field", "Value"])];
@@ -1578,70 +1870,71 @@ async fn shift_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Strin
     }
     let body = html! {
         div.toolbar {
-            a.btn href="/reports/shifts" { "← Shifts" }
-            @if s.closed_at.is_none() { span.badge.accent { "Open" } } @else { span.badge { "Closed" } }
+            a.btn href="/reports/shifts" { (ctx.t("← Shifts")) }
+            @if s.closed_at.is_none() { span.badge.accent { (ctx.t("Open")) } } @else { span.badge { (ctx.t("Closed")) } }
             span.spacer {}
-            a.btn href=(format!("/reports/shifts/{id}.csv")) { "Export CSV" }
+            a.btn href=(format!("/reports/shifts/{id}.csv")) { (ctx.t("Export CSV")) }
         }
         (kpis(&[
-            ("Expected cash", ctx.money(s.expected())),
-            ("Actual cash", opt_money(&ctx, s.actual_cash)),
-            ("Difference", opt_money(&ctx, s.difference())),
-            ("Net sales", ctx.money(t.net())),
+            (ctx.t("Expected cash"), ctx.money(s.expected())),
+            (ctx.t("Actual cash"), opt_money(&ctx, s.actual_cash)),
+            (ctx.t("Difference"), opt_money(&ctx, s.difference())),
+            (ctx.t("Net sales"), ctx.money(t.net())),
         ]))
         div.card {
-            h2 { "Details" }
+            h2 { (ctx.t("Details")) }
             div.grid3 {
-                (field("Store", html! { (or_dash(&s.store)) }))
-                (field("POS device", html! { (or_dash(&s.device)) }))
-                (field("Opened", html! { (ctx.dt(s.opened_at)) " · " (or_dash(&s.opened_by)) }))
-                (field("Closed", html! {
-                    @if let Some(c) = s.closed_at { (ctx.dt(c)) " · " (or_dash(&s.closed_by)) } @else { "Still open" }
+                (field(ctx.t("Store"), html! { (or_dash(&s.store)) }))
+                (field(ctx.t("POS device"), html! { (or_dash(&s.device)) }))
+                (field(ctx.t("Opened"), html! { (ctx.dt(s.opened_at)) " · " (or_dash(&s.opened_by)) }))
+                (field(ctx.t("Closed"), html! {
+                    @if let Some(c) = s.closed_at { (ctx.dt(c)) " · " (or_dash(&s.closed_by)) } @else { (ctx.t("Still open")) }
                 }))
-                (field("Receipts", html! {
+                (field(ctx.t("Receipts"), html! {
                     a href=(format!("/reports/receipts?from={}&to={}", ctx.date(s.opened_at), ctx.date(s.closed_at.unwrap_or_else(timeutil::now))))
-                        { (t.sales) " sales, " (t.refund_count) " refunds" }
+                        { (ctx.tf("{} sales, {} refunds", &[&t.sales, &t.refund_count])) }
                 }))
             }
         }
         div.grid2 {
             div.card {
-                h2 { "Cash drawer" }
+                h2 { (ctx.t("Cash drawer")) }
                 table.data {
                     tbody {
-                        @for (label, v) in &drawer { tr { td { (label) } td.num { (ctx.money(*v)) } } }
+                        @for (label, v) in &drawer { tr { td { (ctx.t(label)) } td.num { (ctx.money(*v)) } } }
                     }
                     tfoot {
-                        tr { td { "Expected cash" } td.num { (ctx.money(s.expected())) } }
-                        tr { td { "Actual cash" } td.num { (opt_money(&ctx, s.actual_cash)) } }
-                        tr { td { "Difference" } td.num { (opt_money(&ctx, s.difference())) } }
+                        tr { td { (ctx.t("Expected cash")) } td.num { (ctx.money(s.expected())) } }
+                        tr { td { (ctx.t("Actual cash")) } td.num { (opt_money(&ctx, s.actual_cash)) } }
+                        tr { td { (ctx.t("Difference")) } td.num { (opt_money(&ctx, s.difference())) } }
                     }
                 }
+                p.muted { (ctx.t("Cash payments include cash tips and cash rounding.")) }
             }
             div.card {
-                h2 { "Sales" }
+                h2 { (ctx.t("Sales")) }
                 table.data {
                     tbody {
-                        @for (label, v) in &sales_rows { tr { td { (label) } td.num { (ctx.money(*v)) } } }
+                        @for (label, v) in &sales_rows { tr { td { (ctx.t(label)) } td.num { (ctx.money(*v)) } } }
                     }
                 }
             }
         }
         div.card {
-            h2 { "Payments" }
+            h2 { (ctx.t("Payments")) }
             @if pays.is_empty() {
-                p.muted { "No payments in this shift." }
+                p.muted { (ctx.t("No payments in this shift.")) }
             } @else {
-                (payment_table(&ctx, &pays))
+                (payment_table(&ctx, &pays, &Hidden::default()))
             }
         }
         div.card {
-            h2 { "Pay in / pay out" }
+            h2 { (ctx.t("Pay in / pay out")) }
             @if moves.is_empty() {
-                p.muted { "No cash was paid in or out." }
+                p.muted { (ctx.t("No cash was paid in or out.")) }
             } @else {
                 table.data {
-                    thead { tr { th { "Time" } th { "Employee" } th { "Comment" } th.num { "Amount" } } }
+                    thead { tr { th { (ctx.t("Time")) } th { (ctx.t("Employee")) } th { (ctx.t("Comment")) } th.num { (ctx.t("Amount")) } } }
                     tbody {
                         @for (kind, amount, comment, at, emp) in &moves {
                             tr {
@@ -1656,7 +1949,7 @@ async fn shift_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Strin
             }
         }
     };
-    Ok(ui::page(&ctx, &format!("Shift {}", ctx.dt(s.opened_at)), "/reports/shifts", body).into_response())
+    Ok(ui::page(&ctx, &ctx.tf("Shift {}", &[&ctx.dt(s.opened_at)]), "/reports/shifts", body).into_response())
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1666,7 +1959,8 @@ async fn shift_detail(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sales::{LineInput, PaymentInput, RefundInput, RefundLineInput, SaleInput};
+    use crate::sales::{RefundInput, SaleInput};
+    use serde_json::{json, Value};
 
     struct Fx {
         db: SqlitePool,
@@ -1683,6 +1977,15 @@ mod tests {
         oat: i64,
         promo: i64,
         shift: i64,
+    }
+
+    impl Fx {
+        fn cleanup(self) {
+            drop(self.db);
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
+            }
+        }
     }
 
     async fn id(db: &SqlitePool, sql: &str, binds: &[&str]) -> i64 {
@@ -1746,26 +2049,37 @@ mod tests {
         Fx { db, path, bid, eid, store, device, cash, card, small, large, cookie, oat, promo, shift }
     }
 
-    fn line(variant_id: i64, quantity: f64, mods: Vec<i64>) -> LineInput {
-        LineInput { variant_id, quantity, price: None, modifier_option_ids: mods, note: String::new() }
+    /// A ticket line as the POS sends it (JSON, so new optional fields in the sales engine keep these tests building).
+    fn line(variant_id: i64, quantity: f64, mods: Vec<i64>) -> Value {
+        json!({ "variant_id": variant_id, "quantity": quantity, "modifier_option_ids": mods })
     }
 
-    async fn sell(fx: &Fx, lines: Vec<LineInput>, discount_ids: Vec<i64>, payment_type_id: i64, amount: i64) -> i64 {
-        let input = SaleInput {
-            store_id: fx.store,
-            device_id: Some(fx.device),
-            customer_id: None,
-            dining_option_id: None,
-            note: String::new(),
-            lines,
-            discount_ids,
-            redeem_points: 0,
-            payments: vec![PaymentInput { payment_type_id, amount }],
-        };
+    async fn sell(fx: &Fx, lines: Vec<Value>, discount_ids: Vec<i64>, payment_type_id: i64, amount: i64) -> i64 {
+        let input: SaleInput = serde_json::from_value(json!({
+            "store_id": fx.store,
+            "device_id": fx.device,
+            "lines": lines,
+            "discount_ids": discount_ids,
+            "payments": [{ "payment_type_id": payment_type_id, "amount": amount }],
+        }))
+        .unwrap();
         let mut tx = fx.db.begin().await.unwrap();
         let r = sales::record_sale(&mut tx, fx.bid, fx.eid, &input, sales::Mode::Commit).await.unwrap();
         tx.commit().await.unwrap();
         r.receipt_id
+    }
+
+    async fn refund_all(fx: &Fx, receipt_id: i64, line_id: i64, quantity: f64) -> i64 {
+        let input: RefundInput = serde_json::from_value(json!({
+            "receipt_id": receipt_id,
+            "lines": [{ "line_id": line_id, "quantity": quantity }],
+            "device_id": fx.device,
+        }))
+        .unwrap();
+        let mut tx = fx.db.begin().await.unwrap();
+        let r = sales::record_refund(&mut tx, fx.bid, fx.eid, &input).await.unwrap().receipt_id;
+        tx.commit().await.unwrap();
+        r
     }
 
     async fn cancel(fx: &Fx, receipt_id: i64) -> anyhow::Result<()> {
@@ -1773,6 +2087,38 @@ mod tests {
         sales::cancel_receipt(&mut tx, fx.bid, receipt_id, fx.eid).await?;
         tx.commit().await.unwrap();
         Ok(())
+    }
+
+    /// Adds a tip and a rounding adjustment to a recorded sale, the way the POS stores them: the receipt's
+    /// payment grows by tip + rounding so payments still add up to the money collected.
+    async fn add_tip_and_rounding(fx: &Fx, receipt_id: i64, tip: i64, rounding: i64) {
+        sqlx::query("UPDATE receipts SET tip = ?, rounding = ? WHERE id = ?")
+            .bind(tip)
+            .bind(rounding)
+            .bind(receipt_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE receipt_payments SET amount = amount + ? WHERE id = (SELECT MIN(id) FROM receipt_payments WHERE receipt_id = ?)")
+            .bind(tip + rounding)
+            .bind(receipt_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+    }
+
+    async fn ctx_for(fx: &Fx) -> Ctx {
+        Ctx {
+            employee_id: fx.eid,
+            business_id: fx.bid,
+            name: "Owner".into(),
+            email: "owner@example.test".into(),
+            is_owner: true,
+            backoffice: true,
+            pos: true,
+            perms: vec![],
+            biz: crate::auth::load_business(&fx.db, fx.bid).await.unwrap(),
+        }
     }
 
     fn find<'a, T>(rows: &'a [T], pred: impl Fn(&T) -> bool) -> &'a T {
@@ -1793,23 +2139,13 @@ mod tests {
         let c = sell(&fx, vec![line(fx.cookie, 1.0, vec![])], vec![], fx.cash, 300).await;
         // R: full refund of B
         let b_line: i64 = sqlx::query_scalar("SELECT id FROM receipt_lines WHERE receipt_id = ?").bind(b).fetch_one(&fx.db).await.unwrap();
-        let mut tx = fx.db.begin().await.unwrap();
-        let refund = sales::record_refund(
-            &mut tx,
-            fx.bid,
-            fx.eid,
-            &RefundInput { receipt_id: b, lines: vec![RefundLineInput { line_id: b_line, quantity: 1.0 }], device_id: Some(fx.device) },
-        )
-        .await
-        .unwrap()
-        .receipt_id;
-        tx.commit().await.unwrap();
+        let refund = refund_all(&fx, b, b_line, 1.0).await;
 
         // ---- summary ----
         let t = totals(&fx.db, &f).await.unwrap();
         assert_eq!(
             t,
-            Totals { gross: 2500, refunds: 700, discounts: 150, cost: 600, taxes: 108, sales: 3, refund_count: 1 }
+            Totals { gross: 2500, refunds: 700, discounts: 150, cost: 600, taxes: 108, tips: 0, rounding: 0, sales: 3, refund_count: 1 }
         );
         assert_eq!(t.net(), 1650);
         assert_eq!(t.profit(), 1050);
@@ -1835,8 +2171,10 @@ mod tests {
         assert_eq!(items[0].variant, "Small", "sorted by net sales");
         let cats = by_category(&fx.db, &f).await.unwrap();
         let drinks = find(&cats, |r| r.name == "Drinks");
+        assert_eq!(drinks.category.as_deref(), Some("Drinks"));
         assert_eq!((drinks.sold, drinks.refunded, drinks.net, drinks.cost), (3.0, 1.0, 1080, 400));
         let none = find(&cats, |r| r.name == "No category");
+        assert_eq!(none.category, None);
         assert_eq!((none.sold, none.net, none.cost), (2.0, 570, 200));
         assert_eq!(cats.iter().map(|r| r.net).sum::<i64>(), t.net());
 
@@ -1917,10 +2255,171 @@ mod tests {
         assert_eq!(totals(&fx.db, &other).await.unwrap(), Totals::default());
         assert!(by_item(&fx.db, &other).await.unwrap().is_empty());
 
-        drop(fx.db);
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", fx.path.display()));
+        fx.cleanup();
+    }
+
+    #[tokio::test]
+    async fn tips_and_rounding_stay_out_of_net_sales_and_taxes() {
+        let fx = setup().await;
+        let f = Filter { business_id: fx.bid, start: 0, end: timeutil::now() + 86_400, store: None, employee: None };
+        // A: 1 large coffee on card: net 700, VAT 70, total 770; the customer adds a 1.50 tip -> card 920.
+        let a = sell(&fx, vec![line(fx.large, 1.0, vec![])], vec![], fx.card, 770).await;
+        // B: 1 small coffee + 1 cookie in cash: net 800, VAT 50, total 850; tip 1.00 and rounding −0.02 -> cash 948.
+        let b = sell(&fx, vec![line(fx.small, 1.0, vec![]), line(fx.cookie, 1.0, vec![])], vec![], fx.cash, 850).await;
+        // R: the cookie of B comes back (refunds never carry tip or rounding): cash refund 300.
+        let cookie_line: i64 = sqlx::query_scalar("SELECT id FROM receipt_lines WHERE receipt_id = ? AND variant_id = ?")
+            .bind(b)
+            .bind(fx.cookie)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+        refund_all(&fx, b, cookie_line, 1.0).await;
+
+        let before = totals(&fx.db, &f).await.unwrap();
+        let taxes_before = by_tax(&fx.db, &f).await.unwrap();
+        assert_eq!((before.tips, before.rounding), (0, 0));
+        add_tip_and_rounding(&fx, a, 150, 0).await;
+        add_tip_and_rounding(&fx, b, 100, -2).await;
+
+        // Net sales, profit and taxes don't move; tips and rounding get their own totals.
+        let t = totals(&fx.db, &f).await.unwrap();
+        assert_eq!(t, Totals { tips: 250, rounding: -2, ..before });
+        assert_eq!((t.gross, t.refunds, t.net(), t.profit(), t.taxes), (1500, 300, 1200, 700, 120));
+        let taxes = by_tax(&fx.db, &f).await.unwrap();
+        assert_eq!(
+            taxes.iter().map(|r| (r.taxable, r.amount)).collect::<Vec<_>>(),
+            taxes_before.iter().map(|r| (r.taxable, r.amount)).collect::<Vec<_>>()
+        );
+        assert_eq!(taxable_sales(&fx.db, &f).await.unwrap(), 1200);
+        let days = totals_by_day(&fx.db, &f, 480).await.unwrap();
+        assert_eq!(days[0].1, t);
+        let emps = by_employee(&fx.db, &f).await.unwrap();
+        assert_eq!((emps[0].t.tips, emps[0].t.net()), (250, 1200));
+
+        // Payment types report what was collected, tips and rounding included.
+        let pays = by_payment_type(&fx.db, &f).await.unwrap();
+        let card = find(&pays, |p| p.name == "Card");
+        assert_eq!((card.pay_amount, card.net()), (920, 920));
+        let cash = find(&pays, |p| p.name == "Cash");
+        assert_eq!((cash.pay_amount, cash.refund_amount, cash.net()), (948, 300, 648));
+
+        // Expected cash: 10000 + cash 948 − refund 300 + paid in 500 − paid out 200.
+        let s = shift_get(&fx.db, fx.bid, fx.shift).await.unwrap().unwrap();
+        assert_eq!(s.expected(), 10948);
+        assert_eq!(shift_totals(&fx.db, fx.bid, fx.shift).await.unwrap(), t);
+
+        // The summary's KPI/columns: Tips and Rounding columns carry them, Net sales and Taxes don't.
+        let ctx = ctx_for(&fx).await;
+        let today = timeutil::local_date(timeutil::now(), 480);
+        let bs = buckets(today, today, "day", &days);
+        let csv = summary_csv(&ctx, &bs, &t, &Hidden::default());
+        let col = |name: &str| csv[0].iter().position(|h| h == name).unwrap();
+        let total_row = csv.last().unwrap();
+        assert_eq!(total_row[0], "Total");
+        assert_eq!(total_row[col("Net sales")], "12.00");
+        assert_eq!(total_row[col("Taxes")], "1.20");
+        assert_eq!(total_row[col("Tips")], "2.50");
+        assert_eq!(total_row[col("Rounding")], "-0.02");
+        assert_eq!(csv[1][col("Tips")], "2.50");
+
+        fx.cleanup();
+    }
+
+    #[tokio::test]
+    async fn column_picker_hides_columns_in_table_and_csv() {
+        let fx = setup().await;
+        let f = Filter { business_id: fx.bid, start: 0, end: timeutil::now() + 86_400, store: None, employee: None };
+        let a = sell(&fx, vec![line(fx.large, 1.0, vec![])], vec![], fx.card, 770).await;
+        add_tip_and_rounding(&fx, a, 150, 0).await;
+        let ctx = ctx_for(&fx).await;
+
+        // Nothing saved yet: every column shows.
+        assert_eq!(hidden_columns(&fx.db, fx.eid, "sales").await.unwrap(), Hidden::default());
+        let all = strs(&SUMMARY_COLS.iter().map(|c| c.key).collect::<Vec<_>>());
+        assert!(hidden_from_shown(SUMMARY_COLS, &all).is_empty());
+
+        // The picker posts the ticked keys; unknown keys are ignored.
+        let shown: Vec<String> = all.iter().filter(|k| *k != "tips" && *k != "cost").cloned().chain(["bogus".to_string()]).collect();
+        let hide = hidden_from_shown(SUMMARY_COLS, &shown);
+        assert_eq!(hide, vec!["cost", "tips"]);
+        save_hidden_columns(&fx.db, fx.eid, "sales", &hide).await.unwrap();
+        let hidden = hidden_columns(&fx.db, fx.eid, "sales").await.unwrap();
+        assert!(!hidden.shows("tips") && !hidden.shows("cost") && hidden.shows("net"));
+        // Per employee and per report.
+        assert_eq!(hidden_columns(&fx.db, fx.eid, "items").await.unwrap(), Hidden::default());
+        assert_eq!(hidden_columns(&fx.db, fx.eid + 1, "sales").await.unwrap(), Hidden::default());
+        // Saving again replaces the previous choice.
+        save_hidden_columns(&fx.db, fx.eid, "items", &["category"]).await.unwrap();
+        save_hidden_columns(&fx.db, fx.eid, "items", &["refunded"]).await.unwrap();
+        let item_hidden = hidden_columns(&fx.db, fx.eid, "items").await.unwrap();
+        assert!(item_hidden.shows("category") && !item_hidden.shows("refunded"));
+
+        // CSV: hidden columns are gone from the header and every row.
+        let t = totals(&fx.db, &f).await.unwrap();
+        let today = timeutil::local_date(timeutil::now(), 480);
+        let bs = buckets(today, today, "day", &totals_by_day(&fx.db, &f, 480).await.unwrap());
+        let full = summary_csv(&ctx, &bs, &t, &Hidden::default());
+        let picked = summary_csv(&ctx, &bs, &t, &hidden);
+        assert_eq!(full[0].len(), 1 + SUMMARY_COLS.len());
+        assert_eq!(picked[0].len(), full[0].len() - 2);
+        assert!(!picked[0].iter().any(|h| h == "Tips" || h == "Cost of goods"));
+        assert!(picked[0].iter().any(|h| h == "Net sales"));
+        assert!(picked.iter().all(|r| r.len() == picked[0].len()));
+        assert_eq!(picked.last().unwrap()[picked[0].iter().position(|h| h == "Net sales").unwrap()], "7.00");
+
+        // Table: the same columns disappear.
+        let html_full = summary_table(&ctx, "day", &bs, &t, &Hidden::default()).into_string();
+        let html_picked = summary_table(&ctx, "day", &bs, &t, &hidden).into_string();
+        assert!(html_full.contains(">Tips</th>") && html_full.contains(">Cost of goods</th>"));
+        assert!(!html_picked.contains(">Tips</th>") && !html_picked.contains(">Cost of goods</th>"));
+        assert!(html_picked.contains(">Net sales</th>"));
+        assert!(!html_picked.contains("RM1.50"), "the tip amount is no longer shown");
+
+        // Sales by item: hiding the category drops it from the CSV but keeps item and variant.
+        let items = by_item(&fx.db, &f).await.unwrap();
+        let only_cat = Hidden::parse("category");
+        let item_csv = line_csv(&ctx, &items, true, &only_cat);
+        assert_eq!(item_csv[0], strs(&["Item", "Variant", "Items sold", "Items refunded", "Net sales", "Cost of goods", "Gross profit"]));
+        assert_eq!(item_csv[1][..3], strs(&["Coffee", "Large", "1"])[..]);
+        assert!(!line_table(&ctx, &items, true, &only_cat).into_string().contains(">Category</th>"));
+
+        // Payment types and employees use the same picker.
+        let pays = by_payment_type(&fx.db, &f).await.unwrap();
+        let (prow, ptotal) = payment_rows(&ctx, &pays);
+        let pcsv = picked_csv(&["Payment type"], PAYMENT_COLS, &Hidden::parse("pay_n,refund_n"), &prow, Some(&ptotal));
+        assert_eq!(pcsv[0], strs(&["Payment type", "Payment amount", "Refund amount", "Net amount"]));
+        assert_eq!(pcsv[1], strs(&["Card", "9.20", "0.00", "9.20"]));
+        assert!(pickable("employees").is_some() && pickable("receipts").is_none());
+
+        fx.cleanup();
+    }
+
+    /// Every fixed-text key this file translates (ctx.t / ctx.tf literals), every column label, month and day
+    /// name has a Malay translation (here or in `i18n::COMMON`).
+    #[test]
+    fn every_key_has_malay() {
+        let src = include_str!("reports.rs");
+        let mut keys: Vec<&str> = Vec::new();
+        for pat in ["ctx.t(\"", "ctx.tf(\""] {
+            for (i, _) in src.match_indices(pat) {
+                let rest = &src[i + pat.len()..];
+                keys.push(&rest[..rest.find('"').unwrap()]);
+            }
         }
+        keys.extend(PICKABLE.iter().flat_map(|(_, cols)| cols.iter().map(|c| c.label)));
+        keys.extend(MONTHS);
+        keys.extend(WEEKDAYS);
+        keys.extend([
+            "Starting cash", "Cash payments", "Cash refunds", "Paid in", "Paid out", "Gross sales", "Refunds", "Discounts",
+            "Net sales", "Taxes", "Tips", "Rounding",
+        ]);
+        // i18n::COMMON words whose Malay is spelled the same (so `tr` can't tell they're translated)
+        const SAME_IN_COMMON: &[&str] = &["Item", "Items", "Status"];
+        let missing: Vec<&str> = keys
+            .into_iter()
+            .filter(|k| !MS.iter().any(|(en, _)| en == k) && crate::i18n::tr("ms", k) == *k && !SAME_IN_COMMON.contains(k))
+            .collect();
+        assert!(missing.is_empty(), "no Malay for {missing:?}");
     }
 
     #[test]
@@ -1940,3 +2439,151 @@ mod tests {
         assert_eq!(fmt_margin(margin(25, 100)), "25%");
     }
 }
+
+/// Malay translations for this module (see src/i18n.rs).
+pub const MS: crate::i18n::Dict = &[
+    // report names
+    ("Sales summary", "Ringkasan jualan"),
+    ("Sales by item", "Jualan mengikut item"),
+    ("Sales by category", "Jualan mengikut kategori"),
+    ("Sales by employee", "Jualan mengikut pekerja"),
+    ("Sales by payment type", "Jualan mengikut jenis pembayaran"),
+    ("Receipts", "Resit"),
+    ("Sales by modifier", "Jualan mengikut pengubah suai"),
+    ("Discounts", "Diskaun"),
+    ("Taxes", "Cukai"),
+    ("Shifts", "Syif"),
+    // money
+    ("Gross sales", "Jualan kasar"),
+    ("Refunds", "Bayaran balik"),
+    ("Net sales", "Jualan bersih"),
+    ("Cost of goods", "Kos barangan"),
+    ("Gross profit", "Untung kasar"),
+    ("Margin", "Margin"),
+    ("Tips", "Tip"),
+    ("Tip", "Tip"),
+    ("Rounding", "Pembundaran"),
+    ("Net sales, gross profit and taxes don't include tips or cash rounding.", "Jualan bersih, untung kasar dan cukai tidak termasuk tip atau pembundaran tunai."),
+    // summary
+    ("Period", "Tempoh"),
+    ("Net sales by day", "Jualan bersih mengikut hari"),
+    ("Net sales by week", "Jualan bersih mengikut minggu"),
+    ("Net sales by month", "Jualan bersih mengikut bulan"),
+    ("Week of {}", "Minggu bermula {}"),
+    // column picker
+    ("Columns", "Lajur"),
+    ("Show these columns", "Papar lajur ini"),
+    ("Keep at least one column.", "Kekalkan sekurang-kurangnya satu lajur."),
+    // items & categories
+    ("Items sold", "Item dijual"),
+    ("Items refunded", "Item dipulangkan"),
+    ("Top 5 items", "5 item teratas"),
+    ("Share", "Bahagian"),
+    ("No category", "Tiada kategori"),
+    ("No items were sold in this period.", "Tiada item dijual dalam tempoh ini."),
+    // employees
+    ("Average sale", "Purata jualan"),
+    ("No sales in this period.", "Tiada jualan dalam tempoh ini."),
+    // payment types
+    ("Payment type", "Jenis pembayaran"),
+    ("Payment transactions", "Transaksi bayaran"),
+    ("Payment amount", "Amaun bayaran"),
+    ("Refund transactions", "Transaksi bayaran balik"),
+    ("Refund amount", "Amaun bayaran balik"),
+    ("Net amount", "Amaun bersih"),
+    ("No payments in this period.", "Tiada bayaran dalam tempoh ini."),
+    ("Payment amounts are what was collected, so they include tips and cash rounding.", "Amaun bayaran ialah wang yang diterima, jadi ia termasuk tip dan pembundaran tunai."),
+    // receipts
+    ("Refund", "Bayaran balik"),
+    ("Sale", "Jualan"),
+    ("Sales", "Jualan"),
+    ("Cancelled", "Dibatalkan"),
+    ("All receipts", "Semua resit"),
+    ("Receipt number", "Nombor resit"),
+    ("No receipts match.", "Tiada resit yang sepadan."),
+    ("Receipt", "Resit"),
+    ("Type", "Jenis"),
+    ("← Receipts", "← Resit"),
+    ("Cancel receipt", "Batalkan resit"),
+    ("Cancel this receipt? Reports will ignore it, and stock and the customer's points and spend are put back.", "Batalkan resit ini? Laporan tidak akan mengambil kiranya, dan stok serta mata dan perbelanjaan pelanggan akan dikembalikan."),
+    ("Refunded", "Dibayar balik"),
+    ("Points earned", "Mata diperoleh"),
+    ("Points redeemed", "Mata ditebus"),
+    ("Details", "Butiran"),
+    ("POS device", "Peranti POS"),
+    ("Dining option", "Pilihan makan"),
+    ("Shift", "Syif"),
+    ("View shift", "Lihat syif"),
+    ("Refund of", "Bayaran balik bagi"),
+    ("Receipt #{}", "Resit #{}"),
+    ("Gross", "Kasar"),
+    ("Discount", "Diskaun"),
+    ("Net", "Bersih"),
+    ("Totals", "Jumlah"),
+    ("Subtotal", "Subjumlah"),
+    ("(included)", "(termasuk)"),
+    ("Amount paid", "Amaun dibayar"),
+    ("Payments", "Bayaran"),
+    ("No payments recorded.", "Tiada bayaran direkodkan."),
+    // modifiers, discounts, taxes
+    ("Modifier", "Pengubah suai"),
+    ("Option", "Pilihan"),
+    ("Quantity sold", "Kuantiti dijual"),
+    ("No modifiers were sold in this period.", "Tiada pengubah suai dijual dalam tempoh ini."),
+    ("Applied", "Digunakan"),
+    ("Amount", "Jumlah"),
+    ("No discounts were applied in this period.", "Tiada diskaun digunakan dalam tempoh ini."),
+    ("Taxable sales", "Jualan bercukai"),
+    ("Non-taxable sales", "Jualan tidak bercukai"),
+    ("Total taxes", "Jumlah cukai"),
+    ("No taxes were charged in this period.", "Tiada cukai dikenakan dalam tempoh ini."),
+    ("Tax", "Cukai"),
+    ("Rate", "Kadar"),
+    ("Tax amount", "Amaun cukai"),
+    ("Included in price", "Termasuk dalam harga"),
+    ("Added to price", "Ditambah pada harga"),
+    // shifts
+    ("No shifts in this period.", "Tiada syif dalam tempoh ini."),
+    ("Opened", "Dibuka"),
+    ("Closed", "Ditutup"),
+    ("Open", "Terbuka"),
+    ("Expected cash", "Tunai dijangka"),
+    ("Actual cash", "Tunai sebenar"),
+    ("Difference", "Perbezaan"),
+    ("← Shifts", "← Syif"),
+    ("Still open", "Masih dibuka"),
+    ("{} sales, {} refunds", "{} jualan, {} bayaran balik"),
+    ("Cash drawer", "Laci tunai"),
+    ("Starting cash", "Tunai permulaan"),
+    ("Cash payments", "Bayaran tunai"),
+    ("Cash refunds", "Bayaran balik tunai"),
+    ("Paid in", "Tunai masuk"),
+    ("Paid out", "Tunai keluar"),
+    ("Cash payments include cash tips and cash rounding.", "Bayaran tunai termasuk tip tunai dan pembundaran tunai."),
+    ("No payments in this shift.", "Tiada bayaran dalam syif ini."),
+    ("Pay in / pay out", "Masuk / keluar tunai"),
+    ("No cash was paid in or out.", "Tiada wang tunai dimasukkan atau dikeluarkan."),
+    ("Time", "Masa"),
+    ("Comment", "Komen"),
+    ("Shift {}", "Syif {}"),
+    // dates
+    ("Jan", "Jan"),
+    ("Feb", "Feb"),
+    ("Mar", "Mac"),
+    ("Apr", "Apr"),
+    ("May", "Mei"),
+    ("Jun", "Jun"),
+    ("Jul", "Jul"),
+    ("Aug", "Ogo"),
+    ("Sep", "Sep"),
+    ("Oct", "Okt"),
+    ("Nov", "Nov"),
+    ("Dec", "Dis"),
+    ("Mon", "Isn"),
+    ("Tue", "Sel"),
+    ("Wed", "Rab"),
+    ("Thu", "Kha"),
+    ("Fri", "Jum"),
+    ("Sat", "Sab"),
+    ("Sun", "Ahd"),
+];

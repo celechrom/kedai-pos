@@ -164,12 +164,12 @@ async fn all_roles(st: &AppState, biz: i64) -> AppResult<Vec<Role>> {
     .await?)
 }
 
-fn access_label(pos: bool, bo: bool) -> &'static str {
+fn access_label(ctx: &Ctx, pos: bool, bo: bool) -> &'static str {
     match (pos, bo) {
-        (true, true) => "POS and back office",
-        (true, false) => "POS only",
-        (false, true) => "Back office only",
-        (false, false) => "No access",
+        (true, true) => ctx.t("POS and back office"),
+        (true, false) => ctx.t("POS only"),
+        (false, true) => ctx.t("Back office only"),
+        (false, false) => ctx.t("No access"),
     }
 }
 
@@ -211,17 +211,16 @@ struct EmpRow {
     store_names: Option<String>,
 }
 
-fn employee_notice(code: &str) -> Option<&'static str> {
+fn employee_notice(ctx: &Ctx, code: &str) -> Option<&'static str> {
     match code {
-        "created" => Some("Employee added."),
-        "saved" => Some("Changes saved."),
-        "deleted" => Some("Employee deleted."),
-        "deactivated" => Some("Employee deactivated. They can no longer sign in or use the POS."),
-        "kept" => Some(
-            "This employee has sales or timecards, so they were deactivated instead of deleted. \
-             Their history is kept, and you can reactivate them at any time.",
-        ),
-        "activated" => Some("Employee reactivated."),
+        "created" => Some(ctx.t("Employee added.")),
+        "saved" => Some(ctx.t("Changes saved.")),
+        "deleted" => Some(ctx.t("Employee deleted.")),
+        "deactivated" => Some(ctx.t("Employee deactivated. They can no longer sign in or use the POS.")),
+        "kept" => Some(ctx.t(
+            "This employee has sales or timecards, so they were deactivated instead of deleted. Their history is kept, and you can reactivate them at any time.",
+        )),
+        "activated" => Some(ctx.t("Employee reactivated.")),
         _ => None,
     }
 }
@@ -256,49 +255,49 @@ async fn list(ctx: Ctx, State(st): State<AppState>, Query(q): Query<ListQ>) -> A
     let rows = query.fetch_all(&st.db).await?;
 
     let body = html! {
-        (notice_box(employee_notice(&q.notice)))
+        (notice_box(employee_notice(&ctx, &q.notice)))
         div.toolbar {
             form.inline method="get" action="/employees" {
-                input type="search" name="search" value=(search) placeholder="Search name, email or phone";
+                input type="search" name="search" value=(search) placeholder=(ctx.t("Search name, email or phone"));
                 " "
                 select name="status" {
-                    option value="" selected[q.status.is_empty()] { "All employees" }
-                    option value="active" selected[q.status == "active"] { "Active" }
-                    option value="inactive" selected[q.status == "inactive"] { "Inactive" }
+                    option value="" selected[q.status.is_empty()] { (ctx.t("All employees")) }
+                    option value="active" selected[q.status == "active"] { (ctx.t("Active")) }
+                    option value="inactive" selected[q.status == "inactive"] { (ctx.t("Inactive")) }
                 }
                 " "
-                button.btn type="submit" { "Search" }
+                button.btn type="submit" { (ctx.t("Search")) }
             }
             span.spacer {}
-            a.btn.primary href="/employees/new" { "+ Add employee" }
+            a.btn.primary href="/employees/new" { (ctx.t("+ Add employee")) }
         }
         @if rows.is_empty() {
-            (ui::empty("No employees match these filters.", Some(("+ Add employee", "/employees/new"))))
+            (ui::empty(ctx.t("No employees match these filters."), Some((ctx.t("+ Add employee"), "/employees/new"))))
         } @else {
             div.table-wrap {
                 table.data {
-                    thead { tr { th { "Name" } th { "Email" } th { "Phone" } th { "Role" } th { "Store access" } th { "Status" } } }
+                    thead { tr { th { (ctx.t("Name")) } th { (ctx.t("Email")) } th { (ctx.t("Phone")) } th { (ctx.t("Role")) } th { (ctx.t("Store access")) } th { (ctx.t("Status")) } } }
                     tbody {
                         @for r in &rows {
                             tr {
                                 td {
                                     a href=(format!("/employees/{}", r.id)) { (r.name) }
-                                    @if r.is_owner { " " span.badge.accent { "Owner" } }
+                                    @if r.is_owner { " " span.badge.accent { (ctx.t("Owner")) } }
                                 }
                                 td {
                                     (r.email.as_deref().unwrap_or(""))
                                     @if r.has_login != 0 && (r.backoffice_access || r.is_owner) {
-                                        " " span.badge title="Can sign in to the back office" { "Back office" }
+                                        " " span.badge title=(ctx.t("Can sign in to the back office")) { (ctx.t("Back office")) }
                                     }
                                 }
                                 td { (r.phone) }
                                 td { (r.role_name) }
                                 td {
-                                    @if r.all_stores { "All stores" }
-                                    @else { (r.store_names.as_deref().unwrap_or("No stores")) }
+                                    @if r.all_stores { (ctx.t("All stores")) }
+                                    @else { (r.store_names.as_deref().unwrap_or(ctx.t("No stores"))) }
                                 }
                                 td {
-                                    @if r.active { span.badge.ok { "Active" } } @else { span.badge.warn { "Inactive" } }
+                                    @if r.active { span.badge.ok { (ctx.t("Active")) } } @else { span.badge.warn { (ctx.t("Inactive")) } }
                                 }
                             }
                         }
@@ -307,7 +306,7 @@ async fn list(ctx: Ctx, State(st): State<AppState>, Query(q): Query<ListQ>) -> A
             }
         }
     };
-    Ok(ui::page(&ctx, "Employee list", "/employees", body))
+    Ok(ui::page(&ctx, ctx.t("Employee list"), "/employees", body))
 }
 
 // ---------- employee form ----------
@@ -348,46 +347,46 @@ fn employee_form(
     html! {
         form.stack method="post" action=(action) {
             label.field {
-                span { "Name" }
+                span { (ctx.t("Name")) }
                 input name="name" value=(emp.map(|e| e.name.as_str()).unwrap_or("")) required maxlength="100" autofocus[emp.is_none()];
             }
             div.grid2 {
                 label.field {
-                    span { "Email" }
+                    span { (ctx.t("Email")) }
                     input type="email" name="email" value=(emp.and_then(|e| e.email.as_deref()).unwrap_or("")) disabled[owner_locked];
                 }
                 label.field {
-                    span { "Phone" }
+                    span { (ctx.t("Phone")) }
                     input type="tel" name="phone" value=(emp.map(|e| e.phone.as_str()).unwrap_or(""));
                 }
             }
             div.grid2 {
                 label.field {
-                    span { "Role" }
+                    span { (ctx.t("Role")) }
                     @if is_owner {
-                        input value=(owner_role_name.unwrap_or("Owner")) disabled;
-                        small.muted { "The owner's role can't be changed." }
+                        input value=(owner_role_name.unwrap_or(ctx.t("Owner"))) disabled;
+                        small.muted { (ctx.t("The owner's role can't be changed.")) }
                     } @else {
                         select name="role_id" required {
                             @for r in roles.iter().filter(|r| !r.is_owner) {
                                 option value=(r.id) selected[Some(r.id) == role_sel] {
-                                    (r.name) " (" (access_label(r.pos_access, r.backoffice_access)) ")"
+                                    (r.name) " (" (access_label(ctx, r.pos_access, r.backoffice_access)) ")"
                                 }
                             }
                         }
                     }
                 }
                 label.field {
-                    span { "POS PIN (4 to 6 digits)" }
+                    span { (ctx.t("POS PIN (4 to 6 digits)")) }
                     input name="pin" value=(emp.map(|e| e.pin.as_str()).unwrap_or("")) inputmode="numeric"
                         pattern="[0-9]{4,6}" maxlength="6" autocomplete="off";
-                    small.muted { "Needed when the role can use the POS. Must be unique among active employees." }
+                    small.muted { (ctx.t("Needed when the role can use the POS. Must be unique among active employees.")) }
                 }
             }
             div {
-                p { strong { "Store access" } }
-                label.check { input type="radio" name="store_access" value="all" checked[all_stores]; "All stores" }
-                label.check { input type="radio" name="store_access" value="selected" checked[!all_stores]; "Only the stores ticked below" }
+                p { strong { (ctx.t("Store access")) } }
+                label.check { input type="radio" name="store_access" value="all" checked[all_stores]; (ctx.t("All stores")) }
+                label.check { input type="radio" name="store_access" value="selected" checked[!all_stores]; (ctx.t("Only the stores ticked below")) }
                 div.grid3 style="margin-top:8px" {
                     @for (id, name) in stores {
                         label.check { input type="checkbox" name="store" value=(id) checked[selected.contains(id)]; (name) }
@@ -395,25 +394,25 @@ fn employee_form(
                 }
             }
             @if owner_locked {
-                p.muted { "Only the owner can change the owner's email and password." }
+                p.muted { (ctx.t("Only the owner can change the owner's email and password.")) }
             } @else {
                 label.field {
-                    span { "Back-office password" }
+                    span { (ctx.t("Back-office password")) }
                     input type="password" name="password" autocomplete="new-password" minlength="8";
                     small.muted {
-                        "Only used when the role has back-office access; the employee signs in with their email. At least 8 characters. "
+                        (ctx.t("Only used when the role has back-office access; the employee signs in with their email. At least 8 characters.")) " "
                         @if emp.is_some() {
-                            "Leave blank to keep the current password. "
-                            @if has_login { "This employee has a password set." } @else { "No password is set yet." }
+                            (ctx.t("Leave blank to keep the current password.")) " "
+                            @if has_login { (ctx.t("This employee has a password set.")) } @else { (ctx.t("No password is set yet.")) }
                         } @else {
-                            "Leave blank if this employee won't sign in to the back office."
+                            (ctx.t("Leave blank if this employee won't sign in to the back office."))
                         }
                     }
                 }
             }
             div.form-actions {
-                button.btn.primary type="submit" { "Save" }
-                a.btn href="/employees" { "Cancel" }
+                button.btn.primary type="submit" { (ctx.t("Save")) }
+                a.btn href="/employees" { (ctx.t("Cancel")) }
             }
         }
     }
@@ -423,7 +422,7 @@ async fn new_form(ctx: Ctx, State(st): State<AppState>) -> AppResult<Html<String
     ctx.require(PERM)?;
     let roles = all_roles(&st, ctx.business_id).await?;
     let stores = db::stores(&st.db, ctx.business_id).await?;
-    Ok(ui::page(&ctx, "Add employee", "/employees", employee_form(&ctx, None, &roles, &stores, &[])))
+    Ok(ui::page(&ctx, ctx.t("Add employee"), "/employees", employee_form(&ctx, None, &roles, &stores, &[])))
 }
 
 async fn edit_form(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Html<String>> {
@@ -438,30 +437,30 @@ async fn edit_form(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) ->
     let body = html! {
         (employee_form(&ctx, Some(&e), &roles, &stores, &selected))
         div.card style="margin-top:20px; max-width:760px" {
-            h2 { "Status" }
+            h2 { (ctx.t("Status")) }
             p {
-                @if e.active { span.badge.ok { "Active" } } @else { span.badge.warn { "Inactive" } }
-                @if e.is_owner { " " span.badge.accent { "Owner" } }
+                @if e.active { span.badge.ok { (ctx.t("Active")) } } @else { span.badge.warn { (ctx.t("Inactive")) } }
+                @if e.is_owner { " " span.badge.accent { (ctx.t("Owner")) } }
             }
             @if e.is_owner {
-                p.muted { "The owner can't be deleted or deactivated." }
+                p.muted { (ctx.t("The owner can't be deleted or deactivated.")) }
             } @else if e.id == ctx.employee_id {
-                p.muted { "You can't deactivate or delete your own account while signed in with it." }
+                p.muted { (ctx.t("You can't deactivate or delete your own account while signed in with it.")) }
             } @else {
                 div.form-actions {
                     @if e.active {
-                        (ui::post_button(&format!("/employees/{}/deactivate", e.id), "Deactivate", "",
-                            Some("Deactivate this employee? They won't be able to sign in or use the POS.")))
+                        (ui::post_button(&format!("/employees/{}/deactivate", e.id), ctx.t("Deactivate"), "",
+                            Some(ctx.t("Deactivate this employee? They won't be able to sign in or use the POS."))))
                     } @else {
-                        (ui::post_button(&format!("/employees/{}/activate", e.id), "Reactivate", "", None))
+                        (ui::post_button(&format!("/employees/{}/activate", e.id), ctx.t("Reactivate"), "", None))
                     }
-                    (ui::post_button(&format!("/employees/{}/delete", e.id), "Delete", "danger",
-                        Some("Delete this employee? If they have sales or timecards they will be deactivated instead.")))
+                    (ui::post_button(&format!("/employees/{}/delete", e.id), ctx.t("Delete"), "danger",
+                        Some(ctx.t("Delete this employee? If they have sales or timecards they will be deactivated instead."))))
                 }
             }
         }
     };
-    Ok(ui::page(&ctx, &format!("Edit employee: {}", e.name), "/employees", body))
+    Ok(ui::page(&ctx, &ctx.tf("Edit employee: {}", &[&e.name]), "/employees", body))
 }
 
 async fn create(ctx: Ctx, State(st): State<AppState>, Form(f): Form<EmployeeForm>) -> AppResult<Response> {
@@ -486,7 +485,7 @@ async fn update(
 async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: EmployeeForm) -> AppResult<i64> {
     let name = f.name.trim();
     if name.is_empty() {
-        return Err(bad("Enter the employee's name."));
+        return Err(bad(ctx.t("Enter the employee's name.")));
     }
     let is_owner = existing.as_ref().is_some_and(|e| e.is_owner);
     // Only the owner may change the owner's sign-in details.
@@ -496,10 +495,10 @@ async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: 
     let role = match existing.as_ref().filter(|e| e.is_owner) {
         Some(e) => load_role(st, ctx.business_id, e.role_id).await?,
         None => {
-            let rid = parse_id(&f.role_id).ok_or_else(|| bad("Pick a role."))?;
+            let rid = parse_id(&f.role_id).ok_or_else(|| bad(ctx.t("Pick a role.")))?;
             let r = load_role(st, ctx.business_id, rid).await?;
             if r.is_owner {
-                return Err(bad("The owner role belongs to the account owner and can't be given to other employees."));
+                return Err(bad(ctx.t("The owner role belongs to the account owner and can't be given to other employees.")));
             }
             r
         }
@@ -511,22 +510,22 @@ async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: 
         f.email.trim().to_string()
     };
     if !email.is_empty() && !valid_email(&email) {
-        return Err(bad("Enter a valid email address, or leave the email blank."));
+        return Err(bad(ctx.t("Enter a valid email address, or leave the email blank.")));
     }
 
     let pin = f.pin.trim();
     if !pin.is_empty() && !valid_pin(pin) {
-        return Err(bad("The POS PIN must be 4 to 6 digits."));
+        return Err(bad(ctx.t("The POS PIN must be 4 to 6 digits.")));
     }
     if pin.is_empty() && role.pos_access {
-        return Err(bad(format!(
+        return Err(bad(ctx.tf(
             "Enter a 4 to 6 digit PIN: the {} role can use the POS, and the PIN is how the employee signs in there.",
-            role.name
+            &[&role.name],
         )));
     }
     let active = existing.as_ref().map(|e| e.active).unwrap_or(true);
     if !pin.is_empty() && active && pin_taken(st, ctx.business_id, pin, existing.as_ref().map(|e| e.id)).await? {
-        return Err(bad("Another active employee already uses this PIN. Pick a different one."));
+        return Err(bad(ctx.t("Another active employee already uses this PIN. Pick a different one.")));
     }
 
     let all_stores = f.store_access != "selected";
@@ -540,7 +539,7 @@ async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: 
             store_ids.insert(sid);
         }
         if store_ids.is_empty() {
-            return Err(bad("Tick at least one store, or give the employee access to all stores."));
+            return Err(bad(ctx.t("Tick at least one store, or give the employee access to all stores.")));
         }
     }
 
@@ -550,9 +549,9 @@ async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: 
         old_hash.clone()
     } else if !role.backoffice_access && !role.is_owner {
         if !f.password.is_empty() {
-            return Err(bad(format!(
+            return Err(bad(ctx.tf(
                 "The {} role has no back-office access, so a password isn't used. Leave the password blank or pick a role with back-office access.",
-                role.name
+                &[&role.name],
             )));
         }
         // Without back-office access there is nothing to sign in to: drop the password.
@@ -566,7 +565,7 @@ async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: 
         old_hash.clone()
     };
     if password_hash.is_some() && email.is_empty() {
-        return Err(bad("Enter an email: it's what this employee uses to sign in to the back office."));
+        return Err(bad(ctx.t("Enter an email: it's what this employee uses to sign in to the back office.")));
     }
     if let Some(e) = &existing {
         if password_hash.is_some() && e.email.as_deref().unwrap_or("") != email {
@@ -614,10 +613,9 @@ async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: 
     let id = match res {
         Ok(id) => id,
         Err(e) if is_unique_violation(&e) => {
-            return Err(bad(
-                "This email is already used to sign in to a Kedai back office. Use a different email, \
-                 or leave the password blank so the employee doesn't sign in.",
-            ))
+            return Err(bad(ctx.t(
+                "This email is already used to sign in to a Sini Mart back office. Use a different email, or leave the password blank so the employee doesn't sign in.",
+            )))
         }
         Err(e) => return Err(e.into()),
     };
@@ -641,10 +639,10 @@ async fn save_employee(ctx: &Ctx, st: &AppState, existing: Option<Employee>, f: 
 
 fn check_removable(ctx: &Ctx, e: &Employee) -> AppResult<()> {
     if e.is_owner {
-        return Err(bad("The owner can't be deleted or deactivated."));
+        return Err(bad(ctx.t("The owner can't be deleted or deactivated.")));
     }
     if e.id == ctx.employee_id {
-        return Err(bad("You can't deactivate or delete your own account while signed in with it."));
+        return Err(bad(ctx.t("You can't deactivate or delete your own account while signed in with it.")));
     }
     Ok(())
 }
@@ -704,9 +702,9 @@ async fn activate(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> 
     ctx.require(PERM)?;
     let e = load_employee(&st, ctx.business_id, id).await?;
     if !e.pin.is_empty() && pin_taken(&st, ctx.business_id, &e.pin, Some(e.id)).await? {
-        return Err(bad(format!(
+        return Err(bad(ctx.tf(
             "Another active employee uses PIN {}. Give {} a different PIN first, then reactivate them.",
-            e.pin, e.name
+            &[&e.pin, &e.name],
         )));
     }
     sqlx::query("UPDATE employees SET active = 1 WHERE id = ? AND business_id = ?")
@@ -730,11 +728,11 @@ struct RoleRow {
     employees: i64,
 }
 
-fn role_notice(code: &str) -> Option<&'static str> {
+fn role_notice(ctx: &Ctx, code: &str) -> Option<&'static str> {
     match code {
-        "created" => Some("Role added."),
-        "saved" => Some("Changes saved."),
-        "deleted" => Some("Role deleted."),
+        "created" => Some(ctx.t("Role added.")),
+        "saved" => Some(ctx.t("Changes saved.")),
+        "deleted" => Some(ctx.t("Role deleted.")),
         _ => None,
     }
 }
@@ -750,27 +748,27 @@ async fn roles_list(ctx: Ctx, State(st): State<AppState>, Query(n): Query<Notice
     .fetch_all(&st.db)
     .await?;
     let body = html! {
-        (notice_box(role_notice(&n.notice)))
+        (notice_box(role_notice(&ctx, &n.notice)))
         div.toolbar {
-            span.muted { "Roles decide what employees can do on the POS and in the back office." }
+            span.muted { (ctx.t("Roles decide what employees can do on the POS and in the back office.")) }
             span.spacer {}
-            a.btn.primary href="/employees/roles/new" { "+ Add role" }
+            a.btn.primary href="/employees/roles/new" { (ctx.t("+ Add role")) }
         }
         div.table-wrap {
             table.data {
-                thead { tr { th { "Role" } th { "Access" } th { "Permissions" } th.num { "Employees" } } }
+                thead { tr { th { (ctx.t("Role")) } th { (ctx.t("Access")) } th { (ctx.t("Permissions")) } th.num { (ctx.t("Employees")) } } }
                 tbody {
                     @for r in &rows {
                         @let nperms = r.permissions.split(',').filter(|p| !p.trim().is_empty()).count();
                         tr {
                             td {
                                 a href=(format!("/employees/roles/{}", r.id)) { (r.name) }
-                                @if r.is_owner { " " span.badge.accent { "Owner" } }
+                                @if r.is_owner { " " span.badge.accent { (ctx.t("Owner")) } }
                             }
-                            td { (access_label(r.pos_access || r.is_owner, r.backoffice_access || r.is_owner)) }
+                            td { (access_label(&ctx, r.pos_access || r.is_owner, r.backoffice_access || r.is_owner)) }
                             td {
-                                @if r.is_owner { "Full access" }
-                                @else { (nperms) " of " (auth::PERMISSIONS.len()) }
+                                @if r.is_owner { (ctx.t("Full access")) }
+                                @else { (ctx.tf("{} of {}", &[&nperms, &auth::PERMISSIONS.len()])) }
                             }
                             td.num { (r.employees) }
                         }
@@ -779,7 +777,7 @@ async fn roles_list(ctx: Ctx, State(st): State<AppState>, Query(n): Query<Notice
             }
         }
     };
-    Ok(ui::page(&ctx, "Access rights", "/employees/roles", body))
+    Ok(ui::page(&ctx, ctx.t("Access rights"), "/employees/roles", body))
 }
 
 #[derive(Deserialize, Default)]
@@ -791,7 +789,7 @@ struct RoleForm {
     perm: Vec<String>,
 }
 
-fn role_form(r: Option<&Role>) -> Markup {
+fn role_form(ctx: &Ctx, r: Option<&Role>) -> Markup {
     let readonly = r.is_some_and(|r| r.is_owner);
     let action = r.map(|r| format!("/employees/roles/{}", r.id)).unwrap_or_else(|| "/employees/roles/new".into());
     let perms: Vec<&str> = r.map(|r| r.permissions.split(',').map(str::trim).collect()).unwrap_or_default();
@@ -802,34 +800,34 @@ fn role_form(r: Option<&Role>) -> Markup {
     let pos_perms = auth::PERMISSIONS.iter().filter(|p| p.0.starts_with("pos_"));
     html! {
         @if readonly {
-            div.notice { "The owner role always has full access to the POS and the back office. It can't be changed or deleted." }
+            div.notice { (ctx.t("The owner role always has full access to the POS and the back office. It can't be changed or deleted.")) }
         }
         form.stack method="post" action=(action) {
             label.field {
-                span { "Role name" }
+                span { (ctx.t("Role name")) }
                 input name="name" value=(r.map(|r| r.name.as_str()).unwrap_or("")) required maxlength="60" disabled[readonly] autofocus[r.is_none()];
             }
             div.grid2 {
-                label.check { input type="checkbox" name="pos_access" value="1" checked[pos] disabled[readonly]; "Can use the POS" }
-                label.check { input type="checkbox" name="backoffice_access" value="1" checked[bo] disabled[readonly]; "Can sign in to the back office" }
+                label.check { input type="checkbox" name="pos_access" value="1" checked[pos] disabled[readonly]; (ctx.t("Can use the POS")) }
+                label.check { input type="checkbox" name="backoffice_access" value="1" checked[bo] disabled[readonly]; (ctx.t("Can sign in to the back office")) }
             }
             div.card {
-                h2 { "Back office" }
-                p.muted { "Sections this role can open in the back office (needs back-office access)." }
+                h2 { (ctx.t("Back office")) }
+                p.muted { (ctx.t("Sections this role can open in the back office (needs back-office access).")) }
                 @for (key, desc) in backoffice_perms {
-                    label.check { input type="checkbox" name="perm" value=(key) checked[has(*key)] disabled[readonly]; (desc) }
+                    label.check { input type="checkbox" name="perm" value=(key) checked[has(*key)] disabled[readonly]; (ctx.t(desc)) }
                 }
             }
             div.card {
                 h2 { "POS" }
-                p.muted { "What this role can do on the POS (needs POS access)." }
+                p.muted { (ctx.t("What this role can do on the POS (needs POS access).")) }
                 @for (key, desc) in pos_perms {
-                    label.check { input type="checkbox" name="perm" value=(key) checked[has(*key)] disabled[readonly]; (desc) }
+                    label.check { input type="checkbox" name="perm" value=(key) checked[has(*key)] disabled[readonly]; (ctx.t(desc)) }
                 }
             }
             div.form-actions {
-                @if !readonly { button.btn.primary type="submit" { "Save" } }
-                a.btn href="/employees/roles" { @if readonly { "Back" } @else { "Cancel" } }
+                @if !readonly { button.btn.primary type="submit" { (ctx.t("Save")) } }
+                a.btn href="/employees/roles" { @if readonly { (ctx.t("Back")) } @else { (ctx.t("Cancel")) } }
             }
         }
     }
@@ -837,7 +835,7 @@ fn role_form(r: Option<&Role>) -> Markup {
 
 async fn role_new_form(ctx: Ctx) -> AppResult<Html<String>> {
     ctx.require(PERM)?;
-    Ok(ui::page(&ctx, "Add role", "/employees/roles", role_form(None)))
+    Ok(ui::page(&ctx, ctx.t("Add role"), "/employees/roles", role_form(&ctx, None)))
 }
 
 async fn role_edit_form(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Html<String>> {
@@ -848,25 +846,25 @@ async fn role_edit_form(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64
         .fetch_one(&st.db)
         .await?;
     let body = html! {
-        (role_form(Some(&r)))
+        (role_form(&ctx, Some(&r)))
         @if !r.is_owner {
             div style="margin-top:20px" {
                 @if used > 0 {
-                    p.muted { (used) " employee(s) have this role, so it can't be deleted. Give them another role first." }
+                    p.muted { (ctx.tf("{} employee(s) have this role, so it can't be deleted. Give them another role first.", &[&used])) }
                 } @else {
-                    (ui::post_button(&format!("/employees/roles/{}/delete", r.id), "Delete role", "danger", Some("Delete this role?")))
+                    (ui::post_button(&format!("/employees/roles/{}/delete", r.id), ctx.t("Delete role"), "danger", Some(ctx.t("Delete this role?"))))
                 }
             }
         }
     };
-    let title = if r.is_owner { format!("Role: {}", r.name) } else { format!("Edit role: {}", r.name) };
+    let title = if r.is_owner { ctx.tf("Role: {}", &[&r.name]) } else { ctx.tf("Edit role: {}", &[&r.name]) };
     Ok(ui::page(&ctx, &title, "/employees/roles", body))
 }
 
 async fn save_role(ctx: &Ctx, st: &AppState, id: Option<i64>, f: RoleForm) -> AppResult<()> {
     let name = f.name.trim();
     if name.is_empty() {
-        return Err(bad("Enter a role name."));
+        return Err(bad(ctx.t("Enter a role name.")));
     }
     let dup: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM roles WHERE business_id = ? AND lower(name) = lower(?) AND id <> ?",
@@ -877,12 +875,12 @@ async fn save_role(ctx: &Ctx, st: &AppState, id: Option<i64>, f: RoleForm) -> Ap
     .fetch_one(&st.db)
     .await?;
     if dup > 0 {
-        return Err(bad("A role with this name already exists."));
+        return Err(bad(ctx.t("A role with this name already exists.")));
     }
     let pos = f.pos_access.is_some();
     let bo = f.backoffice_access.is_some();
     if !pos && !bo {
-        return Err(bad("Give the role POS access, back-office access, or both."));
+        return Err(bad(ctx.t("Give the role POS access, back-office access, or both.")));
     }
     // Keep only known permission keys, in the canonical order.
     let perms: Vec<&str> =
@@ -934,7 +932,7 @@ async fn role_update(
     ctx.require(PERM)?;
     let r = load_role(&st, ctx.business_id, id).await?;
     if r.is_owner {
-        return Err(bad("The owner role can't be changed."));
+        return Err(bad(ctx.t("The owner role can't be changed.")));
     }
     save_role(&ctx, &st, Some(r.id), f).await?;
     Ok(Redirect::to("/employees/roles?notice=saved").into_response())
@@ -944,16 +942,16 @@ async fn role_delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<i64>) 
     ctx.require(PERM)?;
     let r = load_role(&st, ctx.business_id, id).await?;
     if r.is_owner {
-        return Err(bad("The owner role can't be deleted."));
+        return Err(bad(ctx.t("The owner role can't be deleted.")));
     }
     let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE role_id = ?")
         .bind(r.id)
         .fetch_one(&st.db)
         .await?;
     if used > 0 {
-        return Err(bad(format!(
-            "{used} employee(s) have the {} role (active or inactive). Give them another role before deleting it.",
-            r.name
+        return Err(bad(ctx.tf(
+            "{} employee(s) have the {} role (active or inactive). Give them another role before deleting it.",
+            &[&used, &r.name],
         )));
     }
     sqlx::query("DELETE FROM roles WHERE id = ? AND business_id = ?")
@@ -984,11 +982,11 @@ struct Timecard {
     clock_out: Option<i64>,
 }
 
-fn timecard_notice(code: &str) -> Option<&'static str> {
+fn timecard_notice(ctx: &Ctx, code: &str) -> Option<&'static str> {
     match code {
-        "created" => Some("Timecard added."),
-        "saved" => Some("Timecard saved."),
-        "deleted" => Some("Timecard deleted."),
+        "created" => Some(ctx.t("Timecard added.")),
+        "saved" => Some(ctx.t("Timecard saved.")),
+        "deleted" => Some(ctx.t("Timecard deleted.")),
         _ => None,
     }
 }
@@ -1029,19 +1027,19 @@ async fn timecards_list(
     let base = format!("/employees/timecards{}", ui::range_qs(&q, &range));
 
     let body = html! {
-        (notice_box(timecard_notice(&n.notice)))
+        (notice_box(timecard_notice(&ctx, &n.notice)))
         (ui::range_filter("/employees/timecards", &q, &range, &stores, Some(&emps), false))
         div.toolbar {
-            span.muted { "Times are in the business's time zone (UTC" (fmt_offset(ctx.tz())) ")." }
+            span.muted { (ctx.tf("Times are in the business's time zone (UTC{}).", &[&fmt_offset(ctx.tz())])) }
             span.spacer {}
-            a.btn.primary href="/employees/timecards/new" { "+ Add timecard" }
+            a.btn.primary href="/employees/timecards/new" { (ctx.t("+ Add timecard")) }
         }
         @if rows.is_empty() {
-            (ui::empty("No timecards in this period.", Some(("+ Add timecard", "/employees/timecards/new"))))
+            (ui::empty(ctx.t("No timecards in this period."), Some((ctx.t("+ Add timecard"), "/employees/timecards/new"))))
         } @else {
             div.table-wrap {
                 table.data {
-                    thead { tr { th { "Employee" } th { "Store" } th { "Clock in" } th { "Clock out" } th.num { "Hours" } th {} } }
+                    thead { tr { th { (ctx.t("Employee")) } th { (ctx.t("Store")) } th { (ctx.t("Clock in")) } th { (ctx.t("Clock out")) } th.num { (ctx.t("Hours")) } th {} } }
                     tbody {
                         @for r in &rows {
                             tr {
@@ -1051,7 +1049,7 @@ async fn timecards_list(
                                 td {
                                     @match r.clock_out {
                                         Some(out) => { (ctx.dt(out)) }
-                                        None => { span.badge.accent { "Still clocked in" } }
+                                        None => { span.badge.accent { (ctx.t("Still clocked in")) } }
                                     }
                                 }
                                 td.num {
@@ -1060,7 +1058,7 @@ async fn timecards_list(
                                         None => { "—" }
                                     }
                                 }
-                                td.num { a.btn.small href=(format!("/employees/timecards/{}", r.id)) { "Edit" } }
+                                td.num { a.btn.small href=(format!("/employees/timecards/{}", r.id)) { (ctx.t("Edit")) } }
                             }
                         }
                     }
@@ -1069,7 +1067,7 @@ async fn timecards_list(
         }
         (ui::pager(&base, page, has_more))
     };
-    Ok(ui::page(&ctx, "Timecards", "/employees/timecards", body))
+    Ok(ui::page(&ctx, ctx.t("Timecards"), "/employees/timecards", body))
 }
 
 /// "+08:00" / "-05:30"
@@ -1100,33 +1098,33 @@ fn timecard_form(
         form.stack method="post" action=(action) {
             div.grid2 {
                 label.field {
-                    span { "Employee" }
+                    span { (ctx.t("Employee")) }
                     select name="employee_id" required {
-                        (ui::options(emps, tc.map(|t| t.employee_id), if tc.is_none() { Some("Pick an employee") } else { None }))
+                        (ui::options(emps, tc.map(|t| t.employee_id), if tc.is_none() { Some(ctx.t("Pick an employee")) } else { None }))
                     }
                 }
                 label.field {
-                    span { "Store" }
+                    span { (ctx.t("Store")) }
                     select name="store_id" required { (ui::store_options(stores, store_sel, None)) }
                 }
             }
             div.grid2 {
                 label.field {
-                    span { "Clock in" }
+                    span { (ctx.t("Clock in")) }
                     input type="datetime-local" name="clock_in" required
                         value=(tc.map(|t| fmt_local_dt(t.clock_in, ctx.tz())).unwrap_or_default());
                 }
                 label.field {
-                    span { "Clock out" }
+                    span { (ctx.t("Clock out")) }
                     input type="datetime-local" name="clock_out"
                         value=(tc.and_then(|t| t.clock_out).map(|t| fmt_local_dt(t, ctx.tz())).unwrap_or_default());
-                    small.muted { "Leave blank if the employee is still clocked in." }
+                    small.muted { (ctx.t("Leave blank if the employee is still clocked in.")) }
                 }
             }
-            p.muted { "Times are in the business's time zone (UTC" (fmt_offset(ctx.tz())) ")." }
+            p.muted { (ctx.tf("Times are in the business's time zone (UTC{}).", &[&fmt_offset(ctx.tz())])) }
             div.form-actions {
-                button.btn.primary type="submit" { "Save" }
-                a.btn href="/employees/timecards" { "Cancel" }
+                button.btn.primary type="submit" { (ctx.t("Save")) }
+                a.btn href="/employees/timecards" { (ctx.t("Cancel")) }
             }
         }
     }
@@ -1147,7 +1145,7 @@ async fn timecard_new_form(ctx: Ctx, State(st): State<AppState>) -> AppResult<Ht
     ctx.require(PERM)?;
     let emps = timecard_employees(&st, ctx.business_id, None).await?;
     let stores = db::stores(&st.db, ctx.business_id).await?;
-    Ok(ui::page(&ctx, "Add timecard", "/employees/timecards", timecard_form(&ctx, None, &emps, &stores)))
+    Ok(ui::page(&ctx, ctx.t("Add timecard"), "/employees/timecards", timecard_form(&ctx, None, &emps, &stores)))
 }
 
 async fn load_timecard(st: &AppState, biz: i64, id: i64) -> AppResult<Timecard> {
@@ -1169,10 +1167,10 @@ async fn timecard_edit_form(ctx: Ctx, State(st): State<AppState>, Path(id): Path
     let body = html! {
         (timecard_form(&ctx, Some(&tc), &emps, &stores))
         div style="margin-top:20px" {
-            (ui::post_button(&format!("/employees/timecards/{}/delete", tc.id), "Delete timecard", "danger", Some("Delete this timecard?")))
+            (ui::post_button(&format!("/employees/timecards/{}/delete", tc.id), ctx.t("Delete timecard"), "danger", Some(ctx.t("Delete this timecard?"))))
         }
     };
-    Ok(ui::page(&ctx, "Edit timecard", "/employees/timecards", body))
+    Ok(ui::page(&ctx, ctx.t("Edit timecard"), "/employees/timecards", body))
 }
 
 /// Validated timecard: (employee_id, store_id, clock_in, clock_out).
@@ -1182,26 +1180,26 @@ async fn validate_timecard(
     id: Option<i64>,
     f: &TimecardForm,
 ) -> AppResult<(i64, i64, i64, Option<i64>)> {
-    let emp_id = parse_id(&f.employee_id).ok_or_else(|| bad("Pick an employee."))?;
+    let emp_id = parse_id(&f.employee_id).ok_or_else(|| bad(ctx.t("Pick an employee.")))?;
     let emp_name: String = sqlx::query_scalar("SELECT name FROM employees WHERE id = ? AND business_id = ?")
         .bind(emp_id)
         .bind(ctx.business_id)
         .fetch_optional(&st.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    let store_id = parse_id(&f.store_id).ok_or_else(|| bad("Pick a store."))?;
+    let store_id = parse_id(&f.store_id).ok_or_else(|| bad(ctx.t("Pick a store.")))?;
     if !db::store_belongs(&st.db, ctx.business_id, store_id).await? {
         return Err(AppError::NotFound);
     }
-    let clock_in = parse_local_dt(&f.clock_in, ctx.tz()).ok_or_else(|| bad("Enter the clock-in date and time."))?;
+    let clock_in = parse_local_dt(&f.clock_in, ctx.tz()).ok_or_else(|| bad(ctx.t("Enter the clock-in date and time.")))?;
     let clock_out = if f.clock_out.trim().is_empty() {
         None
     } else {
-        Some(parse_local_dt(&f.clock_out, ctx.tz()).ok_or_else(|| bad("The clock-out date and time isn't valid."))?)
+        Some(parse_local_dt(&f.clock_out, ctx.tz()).ok_or_else(|| bad(ctx.t("The clock-out date and time isn't valid.")))?)
     };
     if let Some(out) = clock_out {
         if out <= clock_in {
-            return Err(bad("Clock out must be after clock in."));
+            return Err(bad(ctx.t("Clock out must be after clock in.")));
         }
     }
     // Overlap with another timecard of the same employee; an open timecard runs until it is clocked out.
@@ -1218,10 +1216,10 @@ async fn validate_timecard(
     .fetch_optional(&st.db)
     .await?;
     if let Some((cin, cout)) = clash {
-        let until = cout.map(|t| ctx.dt(t)).unwrap_or_else(|| "still clocked in".into());
-        return Err(bad(format!(
-            "This overlaps another timecard for {emp_name} ({} to {until}). Timecards of the same employee can't overlap.",
-            ctx.dt(cin)
+        let until = cout.map(|t| ctx.dt(t)).unwrap_or_else(|| ctx.t("still clocked in").into());
+        return Err(bad(ctx.tf(
+            "This overlaps another timecard for {} ({} to {}). Timecards of the same employee can't overlap.",
+            &[&emp_name, &ctx.dt(cin), &until],
         )));
     }
     Ok((emp_id, store_id, clock_in, clock_out))
@@ -1332,18 +1330,18 @@ async fn hours(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>
         (ui::range_filter("/employees/hours", &q, &range, &stores, None, false))
         div.toolbar {
             span.muted {
-                "Timecards that clocked in during the period."
-                @if open > 0 { " " (open) " still clocked in (not counted in hours)." }
+                (ctx.t("Timecards that clocked in during the period."))
+                @if open > 0 { " " (ctx.tf("{} still clocked in (not counted in hours).", &[&open])) }
             }
             span.spacer {}
-            a.btn href=(format!("/employees/hours.csv{qs}")) { "Export CSV" }
+            a.btn href=(format!("/employees/hours.csv{qs}")) { (ctx.t("Export CSV")) }
         }
         @if rows.is_empty() {
-            (ui::empty("No timecards in this period.", None))
+            (ui::empty(ctx.t("No timecards in this period."), None))
         } @else {
             div.table-wrap {
                 table.data {
-                    thead { tr { th { "Employee" } th.num { "Timecards" } th.num { "Total hours (h:mm)" } th.num { "Hours" } } }
+                    thead { tr { th { (ctx.t("Employee")) } th.num { (ctx.t("Timecards")) } th.num { (ctx.t("Total hours (h:mm)")) } th.num { (ctx.t("Hours")) } } }
                     tbody {
                         @for r in &rows {
                             tr {
@@ -1358,7 +1356,7 @@ async fn hours(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>
                     }
                     tfoot {
                         tr {
-                            td { "Total" }
+                            td { (ctx.t("Total")) }
                             td.num { (total_cards) }
                             td.num { (timeutil::fmt_duration(total_secs)) }
                             td.num { (decimal_hours(total_secs)) }
@@ -1368,7 +1366,7 @@ async fn hours(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>
             }
         }
     };
-    Ok(ui::page(&ctx, "Total hours worked", "/employees/hours", body))
+    Ok(ui::page(&ctx, ctx.t("Total hours worked"), "/employees/hours", body))
 }
 
 async fn hours_csv(ctx: Ctx, State(st): State<AppState>, Query(q): Query<RangeQuery>) -> AppResult<Response> {
@@ -1459,3 +1457,127 @@ mod tests {
         assert_eq!(decimal_hours(27000), "7.50");
     }
 }
+
+/// Malay translations for this module (see src/i18n.rs).
+pub const MS: crate::i18n::Dict = &[
+    ("POS and back office", "POS dan pejabat belakang"),
+    ("POS only", "POS sahaja"),
+    ("Back office only", "Pejabat belakang sahaja"),
+    ("No access", "Tiada akses"),
+    ("Employee added.", "Pekerja telah ditambah."),
+    ("Changes saved.", "Perubahan telah disimpan."),
+    ("Employee deleted.", "Pekerja telah dipadam."),
+    ("Employee deactivated. They can no longer sign in or use the POS.", "Pekerja telah dinyahaktifkan. Mereka tidak lagi boleh log masuk atau menggunakan POS."),
+    ("This employee has sales or timecards, so they were deactivated instead of deleted. Their history is kept, and you can reactivate them at any time.", "Pekerja ini mempunyai jualan atau kad masa, jadi mereka dinyahaktifkan dan bukan dipadam. Sejarah mereka disimpan dan anda boleh mengaktifkannya semula pada bila-bila masa."),
+    ("Employee reactivated.", "Pekerja telah diaktifkan semula."),
+    ("Search name, email or phone", "Cari nama, e-mel atau telefon"),
+    ("Active", "Aktif"),
+    ("Inactive", "Tidak aktif"),
+    ("+ Add employee", "+ Tambah pekerja"),
+    ("No employees match these filters.", "Tiada pekerja sepadan dengan penapis ini."),
+    ("Role", "Peranan"),
+    ("Store access", "Akses kedai"),
+    ("Owner", "Pemilik"),
+    ("Can sign in to the back office", "Boleh log masuk ke pejabat belakang"),
+    ("Back office", "Pejabat belakang"),
+    ("No stores", "Tiada kedai"),
+    ("Employee list", "Senarai pekerja"),
+    ("The owner's role can't be changed.", "Peranan pemilik tidak boleh diubah."),
+    ("POS PIN (4 to 6 digits)", "PIN POS (4 hingga 6 digit)"),
+    ("Needed when the role can use the POS. Must be unique among active employees.", "Diperlukan jika peranan boleh menggunakan POS. Mesti unik dalam kalangan pekerja aktif."),
+    ("Only the stores ticked below", "Hanya kedai yang ditandakan di bawah"),
+    ("Only the owner can change the owner's email and password.", "Hanya pemilik boleh menukar e-mel dan kata laluan pemilik."),
+    ("Back-office password", "Kata laluan pejabat belakang"),
+    ("Only used when the role has back-office access; the employee signs in with their email. At least 8 characters.", "Hanya digunakan apabila peranan mempunyai akses pejabat belakang; pekerja log masuk dengan e-mel mereka. Sekurang-kurangnya 8 aksara."),
+    ("Leave blank to keep the current password.", "Biarkan kosong untuk mengekalkan kata laluan semasa."),
+    ("This employee has a password set.", "Pekerja ini telah menetapkan kata laluan."),
+    ("No password is set yet.", "Belum ada kata laluan ditetapkan."),
+    ("Leave blank if this employee won't sign in to the back office.", "Biarkan kosong jika pekerja ini tidak akan log masuk ke pejabat belakang."),
+    ("Add employee", "Tambah pekerja"),
+    ("The owner can't be deleted or deactivated.", "Pemilik tidak boleh dipadam atau dinyahaktifkan."),
+    ("You can't deactivate or delete your own account while signed in with it.", "Anda tidak boleh menyahaktifkan atau memadam akaun anda sendiri semasa sedang log masuk dengannya."),
+    ("Deactivate", "Nyahaktifkan"),
+    ("Deactivate this employee? They won't be able to sign in or use the POS.", "Nyahaktifkan pekerja ini? Mereka tidak akan dapat log masuk atau menggunakan POS."),
+    ("Reactivate", "Aktifkan semula"),
+    ("Delete this employee? If they have sales or timecards they will be deactivated instead.", "Padam pekerja ini? Jika mereka mempunyai jualan atau kad masa, mereka akan dinyahaktifkan sebagai ganti."),
+    ("Edit employee: {}", "Sunting pekerja: {}"),
+    ("Enter the employee's name.", "Masukkan nama pekerja."),
+    ("Pick a role.", "Pilih peranan."),
+    ("The owner role belongs to the account owner and can't be given to other employees.", "Peranan pemilik milik pemilik akaun dan tidak boleh diberikan kepada pekerja lain."),
+    ("Enter a valid email address, or leave the email blank.", "Masukkan alamat e-mel yang sah, atau biarkan e-mel kosong."),
+    ("The POS PIN must be 4 to 6 digits.", "PIN POS mestilah 4 hingga 6 digit."),
+    ("Enter a 4 to 6 digit PIN: the {} role can use the POS, and the PIN is how the employee signs in there.", "Masukkan PIN 4 hingga 6 digit: peranan {} boleh menggunakan POS, dan PIN ialah cara pekerja log masuk di sana."),
+    ("Another active employee already uses this PIN. Pick a different one.", "Pekerja aktif lain sudah menggunakan PIN ini. Pilih PIN yang berbeza."),
+    ("Tick at least one store, or give the employee access to all stores.", "Tandakan sekurang-kurangnya satu kedai, atau beri pekerja akses ke semua kedai."),
+    ("The {} role has no back-office access, so a password isn't used. Leave the password blank or pick a role with back-office access.", "Peranan {} tiada akses pejabat belakang, jadi kata laluan tidak digunakan. Biarkan kata laluan kosong atau pilih peranan yang mempunyai akses pejabat belakang."),
+    ("Enter an email: it's what this employee uses to sign in to the back office.", "Masukkan e-mel: ia digunakan oleh pekerja ini untuk log masuk ke pejabat belakang."),
+    ("This email is already used to sign in to a Sini Mart back office. Use a different email, or leave the password blank so the employee doesn't sign in.", "E-mel ini sudah digunakan untuk log masuk ke pejabat belakang Sini Mart. Gunakan e-mel lain, atau biarkan kata laluan kosong supaya pekerja tidak log masuk."),
+    ("Another active employee uses PIN {}. Give {} a different PIN first, then reactivate them.", "Pekerja aktif lain menggunakan PIN {}. Berikan {} PIN yang berbeza dahulu, kemudian aktifkan semula mereka."),
+    ("Role added.", "Peranan telah ditambah."),
+    ("Role deleted.", "Peranan telah dipadam."),
+    ("Roles decide what employees can do on the POS and in the back office.", "Peranan menentukan apa yang boleh dilakukan pekerja pada POS dan di pejabat belakang."),
+    ("+ Add role", "+ Tambah peranan"),
+    ("Access", "Akses"),
+    ("Permissions", "Kebenaran"),
+    ("Employees", "Pekerja"),
+    ("Full access", "Akses penuh"),
+    ("{} of {}", "{} daripada {}"),
+    ("Access rights", "Hak akses"),
+    ("The owner role always has full access to the POS and the back office. It can't be changed or deleted.", "Peranan pemilik sentiasa mempunyai akses penuh ke POS dan pejabat belakang. Ia tidak boleh diubah atau dipadam."),
+    ("Role name", "Nama peranan"),
+    ("Can use the POS", "Boleh menggunakan POS"),
+    ("Sections this role can open in the back office (needs back-office access).", "Bahagian yang boleh dibuka oleh peranan ini di pejabat belakang (memerlukan akses pejabat belakang)."),
+    ("What this role can do on the POS (needs POS access).", "Apa yang boleh dilakukan oleh peranan ini pada POS (memerlukan akses POS)."),
+    ("Add role", "Tambah peranan"),
+    ("{} employee(s) have this role, so it can't be deleted. Give them another role first.", "{} pekerja mempunyai peranan ini, jadi ia tidak boleh dipadam. Beri mereka peranan lain dahulu."),
+    ("Delete role", "Padam peranan"),
+    ("Delete this role?", "Padam peranan ini?"),
+    ("Role: {}", "Peranan: {}"),
+    ("Edit role: {}", "Sunting peranan: {}"),
+    ("Enter a role name.", "Masukkan nama peranan."),
+    ("A role with this name already exists.", "Peranan dengan nama ini sudah wujud."),
+    ("Give the role POS access, back-office access, or both.", "Berikan peranan akses POS, akses pejabat belakang, atau kedua-duanya."),
+    ("The owner role can't be changed.", "Peranan pemilik tidak boleh diubah."),
+    ("The owner role can't be deleted.", "Peranan pemilik tidak boleh dipadam."),
+    ("{} employee(s) have the {} role (active or inactive). Give them another role before deleting it.", "{} pekerja mempunyai peranan {} (aktif atau tidak aktif). Beri mereka peranan lain sebelum memadamnya."),
+    ("Timecard added.", "Kad masa telah ditambah."),
+    ("Timecard saved.", "Kad masa telah disimpan."),
+    ("Timecard deleted.", "Kad masa telah dipadam."),
+    ("Times are in the business's time zone (UTC{}).", "Masa mengikut zon waktu perniagaan (UTC{})."),
+    ("+ Add timecard", "+ Tambah kad masa"),
+    ("No timecards in this period.", "Tiada kad masa dalam tempoh ini."),
+    ("Clock in", "Masuk kerja"),
+    ("Clock out", "Keluar kerja"),
+    ("Hours", "Jam"),
+    ("Still clocked in", "Masih bekerja"),
+    ("Timecards", "Kad masa"),
+    ("Pick an employee", "Pilih pekerja"),
+    ("Leave blank if the employee is still clocked in.", "Biarkan kosong jika pekerja masih bekerja."),
+    ("Add timecard", "Tambah kad masa"),
+    ("Delete timecard", "Padam kad masa"),
+    ("Delete this timecard?", "Padam kad masa ini?"),
+    ("Edit timecard", "Sunting kad masa"),
+    ("Pick an employee.", "Pilih pekerja."),
+    ("Pick a store.", "Pilih kedai."),
+    ("Enter the clock-in date and time.", "Masukkan tarikh dan masa masuk kerja."),
+    ("The clock-out date and time isn't valid.", "Tarikh dan masa keluar kerja tidak sah."),
+    ("Clock out must be after clock in.", "Masa keluar kerja mesti selepas masa masuk kerja."),
+    ("still clocked in", "masih bekerja"),
+    ("This overlaps another timecard for {} ({} to {}). Timecards of the same employee can't overlap.", "Ini bertindih dengan kad masa lain bagi {} ({} hingga {}). Kad masa pekerja yang sama tidak boleh bertindih."),
+    ("Timecards that clocked in during the period.", "Kad masa yang bermula dalam tempoh ini."),
+    ("{} still clocked in (not counted in hours).", "{} masih bekerja (tidak dikira dalam jam)."),
+    ("Total hours (h:mm)", "Jumlah jam (j:mm)"),
+    ("Total hours worked", "Jumlah jam bekerja"),
+    ("View sales reports", "Lihat laporan jualan"),
+    ("Cancel receipts", "Batalkan resit"),
+    ("Manage items, categories, modifiers and discounts", "Urus item, kategori, pengubah suai dan diskaun"),
+    ("Manage inventory (orders, transfers, adjustments, counts)", "Urus inventori (pesanan, pemindahan, pelarasan, kiraan)"),
+    ("Manage employees, roles and timecards", "Urus pekerja, peranan dan kad masa"),
+    ("Manage customers", "Urus pelanggan"),
+    ("Edit settings (stores, taxes, payment types...)", "Sunting tetapan (kedai, cukai, jenis pembayaran...)"),
+    ("Manage API tokens and webhooks", "Urus token API dan webhook"),
+    ("POS: apply discounts", "POS: guna diskaun"),
+    ("POS: issue refunds", "POS: keluarkan bayaran balik"),
+    ("POS: open and close shifts, pay in and pay out", "POS: buka dan tutup syif, bayar masuk dan bayar keluar"),
+    ("POS: view all receipts", "POS: lihat semua resit"),
+];

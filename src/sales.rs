@@ -15,7 +15,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
-use crate::{db::variant_label, money, stock, timeutil};
+use crate::{
+    db::variant_label,
+    i18n::{t, tf},
+    money, stock, timeutil,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LineInput {
@@ -53,6 +57,9 @@ pub struct SaleInput {
     /// Loyalty points to redeem (minor units of currency).
     #[serde(default)]
     pub redeem_points: i64,
+    /// Tip added by the customer (minor units), collected on top of the total.
+    #[serde(default)]
+    pub tip: i64,
     #[serde(default)]
     pub payments: Vec<PaymentInput>,
 }
@@ -67,10 +74,25 @@ pub struct SaleResult {
     pub net: i64,
     pub tax_added: i64,
     pub tax_included: i64,
+    /// net + added taxes (what reports count)
     pub total: i64,
+    pub tip: i64,
+    /// signed cash-rounding adjustment
+    pub rounding: i64,
+    /// money collected: total + tip + rounding
+    pub due: i64,
     pub change: i64,
     pub points_earned: i64,
     pub points_redeemed: i64,
+}
+
+/// Round a cash amount to the nearest `step` (half up), e.g. 1003 → 1005 for step 5. Step 0 = no rounding.
+pub fn round_cash(amount: i64, step: i64) -> i64 {
+    if step <= 1 {
+        return amount;
+    }
+    let r = amount.rem_euclid(step);
+    if r * 2 >= step { amount - r + step } else { amount - r }
 }
 
 /// `Quote` computes the totals without writing anything or checking payments and shifts.
@@ -178,7 +200,7 @@ pub async fn record_sale(
     mode: Mode,
 ) -> anyhow::Result<SaleResult> {
     if input.lines.is_empty() {
-        return reject("The ticket is empty.");
+        return reject(t("The ticket is empty."));
     }
     let store_ok: Option<i64> = sqlx::query_scalar("SELECT id FROM stores WHERE id = ? AND business_id = ?")
         .bind(input.store_id)
@@ -186,7 +208,7 @@ pub async fn record_sale(
         .fetch_optional(&mut *conn)
         .await?;
     if store_ok.is_none() {
-        return reject("Unknown store.");
+        return reject(t("Unknown store."));
     }
     if let Some(d) = input.device_id {
         let ok: Option<i64> = sqlx::query_scalar("SELECT id FROM pos_devices WHERE id = ? AND store_id = ? AND business_id = ?")
@@ -196,7 +218,7 @@ pub async fn record_sale(
             .fetch_optional(&mut *conn)
             .await?;
         if ok.is_none() {
-            return reject("That POS device doesn't belong to this store.");
+            return reject(t("That POS device doesn't belong to this store."));
         }
     }
     if let Some(d) = input.dining_option_id {
@@ -207,7 +229,7 @@ pub async fn record_sale(
             .fetch_optional(&mut *conn)
             .await?;
         if ok.is_none() {
-            return reject("Unknown dining option.");
+            return reject(t("Unknown dining option."));
         }
     }
     let customer: Option<(i64, i64)> = match input.customer_id {
@@ -218,14 +240,14 @@ pub async fn record_sale(
                 .fetch_optional(&mut *conn)
                 .await?;
             if row.is_none() {
-                return reject("Unknown customer.");
+                return reject(t("Unknown customer."));
             }
             row
         }
         None => None,
     };
-    let (loyalty_pct, feat_shifts): (f64, bool) =
-        sqlx::query_as("SELECT loyalty_percent, feat_shifts FROM businesses WHERE id = ?")
+    let (loyalty_pct, feat_shifts, decimals): (f64, bool, i64) =
+        sqlx::query_as("SELECT loyalty_percent, feat_shifts, currency_decimals FROM businesses WHERE id = ?")
             .bind(business_id)
             .fetch_one(&mut *conn)
             .await?;
@@ -240,14 +262,14 @@ pub async fn record_sale(
     .fetch_optional(&mut *conn)
     .await?;
     if mode == Mode::Commit && feat_shifts && shift_id.is_none() {
-        return reject("Open a shift before taking sales.");
+        return reject(t("Open a shift before taking sales."));
     }
 
     // ---- lines ----
     let mut lines: Vec<CalcLine> = Vec::new();
     for li in &input.lines {
         if !(li.quantity > 0.0) || !li.quantity.is_finite() {
-            return reject("Quantities must be more than zero.");
+            return reject(t("Quantities must be more than zero."));
         }
         let v: Option<VariantRow> = sqlx::query_as(
             "SELECT i.id AS item_id, i.name AS item_name, i.category_id, v.opt1, v.opt2, v.opt3, v.price, \
@@ -261,15 +283,15 @@ pub async fn record_sale(
         .bind(business_id)
         .fetch_optional(&mut *conn)
         .await?;
-        let Some(v) = v else { return reject("An item on the ticket no longer exists.") };
+        let Some(v) = v else { return reject(t("An item on the ticket no longer exists.")) };
         if v.available == Some(false) {
-            return reject(format!("{} isn't sold in this store.", v.item_name));
+            return reject(tf("{} isn't sold in this store.", &[&v.item_name]));
         }
         let unit = match v.store_price.or(v.price) {
             Some(p) => p,
             None => match li.price {
                 Some(p) if p >= 0 => p,
-                _ => return reject(format!("Enter a price for {}.", v.item_name)),
+                _ => return reject(tf("Enter a price for {}.", &[&v.item_name])),
             },
         };
         let mut mods = Vec::new();
@@ -284,14 +306,17 @@ pub async fn record_sale(
             .bind(v.item_id)
             .fetch_optional(&mut *conn)
             .await?;
-            let Some((mid, mname, mprice)) = m else { return reject("A modifier on the ticket isn't available for its item.") };
+            let Some((mid, mname, mprice)) = m else { return reject(t("A modifier on the ticket isn't available for its item.")) };
             mod_unit += mprice;
             mods.push((mid, *oid, mname, money::round(mprice as f64 * li.quantity)));
         }
+        // taxes on the item, minus any the ticket's dining option is exempt from
         let taxes: Vec<(i64, String, f64, String)> = sqlx::query_as(
-            "SELECT t.id, t.name, t.rate, t.kind FROM item_taxes it JOIN taxes t ON t.id = it.tax_id WHERE it.item_id = ? ORDER BY t.id",
+            "SELECT t.id, t.name, t.rate, t.kind FROM item_taxes it JOIN taxes t ON t.id = it.tax_id WHERE it.item_id = ? \
+             AND NOT EXISTS (SELECT 1 FROM tax_dining_exempt x WHERE x.tax_id = t.id AND x.dining_option_id = ?) ORDER BY t.id",
         )
         .bind(v.item_id)
+        .bind(input.dining_option_id)
         .fetch_all(&mut *conn)
         .await?;
         let unit_cost = stock::unit_cost(conn, li.variant_id).await?;
@@ -330,7 +355,7 @@ pub async fn record_sale(
                 .bind(business_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        let Some((name, kind, value)) = d else { return reject("Unknown discount.") };
+        let Some((name, kind, value)) = d else { return reject(t("Unknown discount.")) };
         let amt = if kind == "percent" {
             money::round(remaining as f64 * value.clamp(0.0, 100.0) / 100.0)
         } else {
@@ -343,14 +368,14 @@ pub async fn record_sale(
     }
     let mut redeemed = 0;
     if input.redeem_points > 0 {
-        let Some((_, balance)) = customer else { return reject("Pick a customer to redeem points.") };
+        let Some((_, balance)) = customer else { return reject(t("Pick a customer to redeem points.")) };
         if input.redeem_points > balance {
-            return reject("The customer doesn't have that many points.");
+            return reject(t("The customer doesn't have that many points."));
         }
         redeemed = input.redeem_points.min(remaining);
         if redeemed > 0 {
             remaining -= redeemed;
-            applied.push((None, "Loyalty points".into(), redeemed));
+            applied.push((None, t("Loyalty points").into(), redeemed));
         }
     }
     let discount_total = gross - remaining;
@@ -384,8 +409,12 @@ pub async fn record_sale(
     let net: i64 = lines.iter().map(|l| l.net).sum();
     let total = net + tax_added;
     let cost: i64 = lines.iter().map(|l| l.cost).sum();
+    if input.tip < 0 {
+        return reject(t("The tip can't be negative."));
+    }
+    let tip = input.tip;
+    let points_earned = if customer.is_some() { money::round(total as f64 * loyalty_pct / 100.0).max(0) } else { 0 };
     if mode == Mode::Quote {
-        let points_earned = if customer.is_some() { money::round(total as f64 * loyalty_pct / 100.0).max(0) } else { 0 };
         return Ok(SaleResult {
             gross,
             discount: discount_total,
@@ -393,38 +422,53 @@ pub async fn record_sale(
             tax_added,
             tax_included,
             total,
+            tip,
+            due: total + tip,
             points_earned,
             points_redeemed: redeemed,
             ..Default::default()
         });
     }
 
-    // ---- payments ----
-    let mut pays: Vec<(i64, String, String, i64)> = Vec::new();
+    // ---- payments, with cash rounding ----
+    // (payment type id, name, method, amount, rounding step)
+    let mut pays: Vec<(i64, String, String, i64, i64)> = Vec::new();
     let mut tendered = 0i64;
     for p in &input.payments {
         if p.amount < 0 {
-            return reject("Payment amounts can't be negative.");
+            return reject(t("Payment amounts can't be negative."));
         }
-        let pt: Option<(String, String)> =
-            sqlx::query_as("SELECT name, method FROM payment_types WHERE id = ? AND business_id = ?")
+        let pt: Option<(String, String, i64)> =
+            sqlx::query_as("SELECT name, method, rounding FROM payment_types WHERE id = ? AND business_id = ?")
                 .bind(p.payment_type_id)
                 .bind(business_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        let Some((name, method)) = pt else { return reject("Unknown payment type.") };
+        let Some((name, method, step)) = pt else { return reject(t("Unknown payment type.")) };
         tendered += p.amount;
-        pays.push((p.payment_type_id, name, method, p.amount));
+        let step = if method == "cash" { step.max(0) } else { 0 };
+        pays.push((p.payment_type_id, name, method, p.amount, step));
     }
-    if tendered < total {
-        return reject(format!("Payment is short by {}.", money::fmt_amount(total - tendered, 2)));
+    let due = total + tip;
+    // Cash rounding applies to what is left for the rounding cash payment after the other payments.
+    let rounding = match pays.iter().find(|p| p.4 > 0) {
+        Some(rp) => {
+            let others: i64 = pays.iter().filter(|p| p.4 == 0).map(|p| p.3).sum();
+            let left = (due - others).max(0);
+            round_cash(left, rp.4) - left
+        }
+        None => 0,
+    };
+    let collect = due + rounding;
+    if tendered < collect {
+        return reject(tf("Payment is short by {}.", &[&money::fmt_amount(collect - tendered, decimals as u32)]));
     }
     let non_cash: i64 = pays.iter().filter(|p| p.2 != "cash").map(|p| p.3).sum();
-    if non_cash > total {
-        return reject("Only cash payments can be more than the amount due.");
+    if non_cash > due {
+        return reject(t("Only cash payments can be more than the amount due."));
     }
-    // record applied amounts so payments add up to the total; change comes out of cash
-    let mut change = tendered - total;
+    // record applied amounts so payments add up to what is collected; change comes out of cash
+    let mut change = tendered - collect;
     for p in pays.iter_mut().rev() {
         if change == 0 {
             break;
@@ -435,8 +479,7 @@ pub async fn record_sale(
             change -= take;
         }
     }
-    let change = tendered - total;
-    let points_earned = if customer.is_some() { money::round(total as f64 * loyalty_pct / 100.0).max(0) } else { 0 };
+    let change = tendered - collect;
 
     // ---- persist ----
     let now = timeutil::now();
@@ -447,8 +490,8 @@ pub async fn record_sale(
     let number = format!("{}-{}", input.device_id.unwrap_or(0), 1000 + seq);
     let rid: i64 = sqlx::query_scalar(
         "INSERT INTO receipts (business_id, number, kind, store_id, device_id, employee_id, customer_id, dining_option_id, \
-         shift_id, created_at, gross, discount, net, tax_added, tax_included, total, cost, points_earned, points_redeemed, note) \
-         VALUES (?,?,'sale',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+         shift_id, created_at, gross, discount, net, tax_added, tax_included, total, cost, points_earned, points_redeemed, note, \
+         tip, rounding) VALUES (?,?,'sale',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(business_id)
     .bind(&number)
@@ -469,6 +512,8 @@ pub async fn record_sale(
     .bind(points_earned)
     .bind(redeemed)
     .bind(input.note.trim())
+    .bind(tip)
+    .bind(rounding)
     .fetch_one(&mut *conn)
     .await?;
     for l in &lines {
@@ -541,8 +586,8 @@ pub async fn record_sale(
             .execute(&mut *conn)
             .await?;
     }
-    for (ptid, name, method, amt) in &pays {
-        if *amt > 0 || total == 0 {
+    for (ptid, name, method, amt, _) in &pays {
+        if *amt > 0 || collect == 0 {
             sqlx::query("INSERT INTO receipt_payments (receipt_id, payment_type_id, name, method, amount) VALUES (?,?,?,?,?)")
                 .bind(rid)
                 .bind(ptid)
@@ -576,6 +621,9 @@ pub async fn record_sale(
         tax_added,
         tax_included,
         total,
+        tip,
+        rounding,
+        due: collect,
         change,
         points_earned,
         points_redeemed: redeemed,
@@ -631,10 +679,10 @@ pub async fn record_refund(
     .fetch_optional(&mut *conn)
     .await?;
     let Some((oid, kind, store_id, customer_id, dining, o_net, o_tax_added, o_total, o_earned, o_redeemed, cancelled)) = orig else {
-        return reject("Receipt not found.");
+        return reject(t("Receipt not found."));
     };
     if kind != "sale" || cancelled {
-        return reject("Only active sale receipts can be refunded.");
+        return reject(t("Only active sale receipts can be refunded."));
     }
     let olines: Vec<OrigLine> = sqlx::query_as(
         "SELECT id, variant_id, item_id, category_id, name, variant_name, quantity, unit_price, gross, discount, net, tax, cost, refunded_qty \
@@ -659,9 +707,9 @@ pub async fn record_refund(
         if want.quantity <= 0.0 {
             continue;
         }
-        let Some(o) = olines.iter().find(|l| l.id == want.line_id) else { return reject("That line isn't on this receipt.") };
+        let Some(o) = olines.iter().find(|l| l.id == want.line_id) else { return reject(t("That line isn't on this receipt.")) };
         if want.quantity > o.quantity - o.refunded_qty + 1e-9 {
-            return reject(format!("Can't refund more {} than was sold.", o.name));
+            return reject(tf("Can't refund more {} than was sold.", &[&o.name]));
         }
         let ratio = want.quantity / o.quantity;
         rl.push(RLine {
@@ -676,7 +724,7 @@ pub async fn record_refund(
         });
     }
     if rl.is_empty() {
-        return reject("Pick at least one item to refund.");
+        return reject(t("Pick at least one item to refund."));
     }
     let gross: i64 = rl.iter().map(|l| l.gross).sum();
     let discount: i64 = rl.iter().map(|l| l.discount).sum();
@@ -899,10 +947,10 @@ pub async fn cancel_receipt(conn: &mut SqliteConnection, business_id: i64, recei
     .fetch_optional(&mut *conn)
     .await?;
     let Some((kind, refund_of, store_id, customer_id, total, earned, redeemed, cancelled)) = r else {
-        return reject("Receipt not found.");
+        return reject(t("Receipt not found."));
     };
     if cancelled {
-        return reject("This receipt is already cancelled.");
+        return reject(t("This receipt is already cancelled."));
     }
     if kind == "sale" {
         let active_refunds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM receipts WHERE refund_of = ? AND cancelled = 0")
@@ -910,7 +958,7 @@ pub async fn cancel_receipt(conn: &mut SqliteConnection, business_id: i64, recei
             .fetch_one(&mut *conn)
             .await?;
         if active_refunds > 0 {
-            return reject("Cancel this receipt's refunds first.");
+            return reject(t("Cancel this receipt's refunds first."));
         }
     }
     let lines: Vec<(i64, f64)> = sqlx::query_as("SELECT variant_id, quantity FROM receipt_lines WHERE receipt_id = ?")
@@ -968,6 +1016,17 @@ mod tests {
     use super::spread;
 
     #[test]
+    fn cash_rounding() {
+        use super::round_cash;
+        assert_eq!(round_cash(1003, 5), 1005);
+        assert_eq!(round_cash(1002, 5), 1000);
+        assert_eq!(round_cash(1007, 5), 1005);
+        assert_eq!(round_cash(1008, 5), 1010);
+        assert_eq!(round_cash(1049, 10), 1050);
+        assert_eq!(round_cash(1234, 0), 1234);
+    }
+
+    #[test]
     fn spread_is_exact() {
         assert_eq!(spread(100, &[1, 1, 1]), vec![34, 33, 33]);
         assert_eq!(spread(0, &[5, 5]), vec![0, 0]);
@@ -976,3 +1035,34 @@ mod tests {
         assert_eq!(s.iter().sum::<i64>(), 999);
     }
 }
+
+/// Malay translations for this module (see src/i18n.rs).
+pub const MS: crate::i18n::Dict = &[
+    ("A modifier on the ticket isn't available for its item.", "Pengubah suai pada tiket tidak tersedia untuk itemnya."),
+    ("An item on the ticket no longer exists.", "Satu item pada tiket sudah tidak wujud."),
+    ("Can't refund more {} than was sold.", "Tidak boleh pulangkan lebih banyak {} daripada yang dijual."),
+    ("Cancel this receipt's refunds first.", "Batalkan bayaran balik resit ini dahulu."),
+    ("Enter a price for {}.", "Masukkan harga untuk {}."),
+    ("Only active sale receipts can be refunded.", "Hanya resit jualan yang aktif boleh dibayar balik."),
+    ("Only cash payments can be more than the amount due.", "Hanya bayaran tunai boleh melebihi jumlah perlu dibayar."),
+    ("Open a shift before taking sales.", "Buka syif sebelum membuat jualan."),
+    ("Payment amounts can't be negative.", "Jumlah bayaran tidak boleh negatif."),
+    ("Payment is short by {}.", "Bayaran kurang sebanyak {}."),
+    ("Pick a customer to redeem points.", "Pilih pelanggan untuk menebus mata ganjaran."),
+    ("Pick at least one item to refund.", "Pilih sekurang-kurangnya satu item untuk dibayar balik."),
+    ("Quantities must be more than zero.", "Kuantiti mesti lebih daripada sifar."),
+    ("Receipt not found.", "Resit tidak dijumpai."),
+    ("That POS device doesn't belong to this store.", "Peranti POS itu bukan milik kedai ini."),
+    ("That line isn't on this receipt.", "Baris itu tiada pada resit ini."),
+    ("The customer doesn't have that many points.", "Pelanggan tidak mempunyai mata ganjaran sebanyak itu."),
+    ("The ticket is empty.", "Tiket kosong."),
+    ("The tip can't be negative.", "Tip tidak boleh negatif."),
+    ("This receipt is already cancelled.", "Resit ini sudah dibatalkan."),
+    ("Unknown customer.", "Pelanggan tidak dikenali."),
+    ("Unknown dining option.", "Pilihan makan tidak dikenali."),
+    ("Unknown discount.", "Diskaun tidak dikenali."),
+    ("Unknown payment type.", "Jenis bayaran tidak dikenali."),
+    ("Unknown store.", "Kedai tidak dikenali."),
+    ("{} isn't sold in this store.", "{} tidak dijual di kedai ini."),
+    ("Loyalty points", "Mata ganjaran"),
+];

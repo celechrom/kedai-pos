@@ -1,8 +1,21 @@
-# Kedai code conventions
+# Sini Mart code conventions
 
-Kedai is a POS back office in Rust: axum 0.8 + sqlx 0.8 (SQLite, runtime queries, no compile-time query
-macros) + maud 0.27 server-rendered HTML. One binary. See `README.md` for the product scope and
-`migrations/` for the schema.
+Sini Mart (crate name `kedai`) is a POS back office in Rust: axum 0.8 + sqlx 0.8 (SQLite, runtime queries,
+no compile-time query macros) + maud 0.27 server-rendered HTML. One binary. See `README.md` for the product
+scope and `migrations/` for the schema. The product name shown to users is **Sini Mart**; never show
+"Kedai" or the name of any other POS product in the UI.
+
+## Translation (English and Bahasa Melayu)
+Every piece of user-visible text goes through the business's language (`ctx.biz.language`, `en` | `ms`):
+- Fixed text: `ctx.t("Item list")`. Text with values: `ctx.tf("{} items imported.", &[&n])` (`{}` filled in order).
+  Keys must be string literals (`&'static str`). Translate before passing text into helpers like `ui::empty`.
+- Each module has `pub const MS: crate::i18n::Dict = &[("English", "Melayu"), ...];` at the bottom of its file.
+  Add a Malay entry for **every** key your file uses. Use natural Malaysian retail Malay (e.g. "Ringkasan jualan",
+  "Senarai item", "Inventori", "Pekerja", "Pelanggan", "Tetapan", "Resit", "Pesanan belian", "Pembekal",
+  "Syif", "Diskaun", "Cukai", "Simpan", "Batal", "Padam"). Words shared by every screen are in `i18n::COMMON`
+  (Save, Cancel, Delete, Name, Store, Total, Price, Cost, ...): don't repeat those.
+- Not translated: data (item names...), CSV column headers, JSON APIs, log messages.
+- `cargo test` checks that no translation is blank.
 
 ## Running
 ```
@@ -77,3 +90,19 @@ Other people edit other files in this crate at the same time.
 - `cargo check` may show errors in files you don't own while someone else is mid-edit: ignore those, fix
   only yours. If the build is blocked by someone else's file, wait a minute and retry.
 - For a running smoke test use your own port and database file so you don't collide with others.
+
+## Schema additions (migration 0004)
+- `businesses.feat_open_tickets`, `businesses.language` (`en` | `ms`).
+- `payment_types.rounding` (cash rounding step in minor units: 0, 5, 10, 50, 100), `tips_enabled`, `tips_presets` ("10,15,20").
+- `receipts.tip` and `receipts.rounding` (signed). **Money collected = total + tip + rounding**, and a receipt's
+  `receipt_payments` add up to exactly that. Net sales, gross profit and taxes exclude tips and rounding.
+  Refunds always have tip = 0 and rounding = 0.
+- `tax_dining_exempt (tax_id, dining_option_id)`: the tax isn't charged on tickets with that dining option.
+- `predefined_tickets` (names offered when saving an open ticket, per store) and `open_tickets` (parked POS tickets).
+- `items.shape` (square | circle | hexagon | octagon), `items.use_image`, `item_images (item_id, content_type, data, updated_at)`.
+- `report_columns (employee_id, report, hidden)`: per-user hidden report columns.
+- `receipt_line_taxes` (migration 0002): per-line tax breakdown; `receipt_taxes` stays the per-receipt total.
+
+## Brand
+Main colour `#ff7518` (CSS `--brand`, with dark text `--brand-ink` on it), accent `#0b5cad` (`--accent`) for links,
+active states and charts. Logo files are in `static/brand/`.

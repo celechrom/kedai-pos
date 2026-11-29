@@ -4,6 +4,8 @@ use axum::{
 };
 use maud::html;
 
+use crate::i18n::t;
+
 /// Error type for every handler. `?` converts any anyhow-compatible error into `Internal`.
 pub enum AppError {
     NotFound,
@@ -31,18 +33,18 @@ pub fn bad(msg: impl Into<String>) -> AppError {
 fn simple_page(title: &str, msg: &str) -> String {
     html! {
         (maud::DOCTYPE)
-        html lang="en" {
+        html lang=(crate::i18n::current()) {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) " · Kedai" }
+                title { (title) " · Sini Mart" }
                 link rel="stylesheet" href="/static/app.css";
             }
             body.auth {
                 main.auth-card {
                     h1 { (title) }
                     p { (msg) }
-                    p { a.btn href="javascript:history.back()" { "Go back" } " " a.btn href="/" { "Home" } }
+                    p { a.btn href="javascript:history.back()" { (t("Go back")) } " " a.btn href="/" { (t("Home")) } }
                 }
             }
         }
@@ -55,25 +57,38 @@ impl IntoResponse for AppError {
         match self {
             AppError::NotFound => (
                 StatusCode::NOT_FOUND,
-                Html(simple_page("Not found", "That page or record doesn't exist.")),
+                Html(simple_page(t("Not found"), t("That page or record doesn't exist."))),
             )
                 .into_response(),
             AppError::Forbidden => (
                 StatusCode::FORBIDDEN,
-                Html(simple_page("No access", "Your role doesn't allow this.")),
+                Html(simple_page(t("No access"), t("Your role doesn't allow this."))),
             )
                 .into_response(),
             AppError::BadRequest(m) => {
-                (StatusCode::BAD_REQUEST, Html(simple_page("Check your input", &m))).into_response()
+                (StatusCode::BAD_REQUEST, Html(simple_page(t("Check your input"), &m))).into_response()
             }
             AppError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Html(simple_page("Something went wrong", "The error has been logged.")),
+                    Html(simple_page(t("Something went wrong"), t("The error has been logged."))),
                 )
                     .into_response()
             }
         }
     }
 }
+
+/// Malay translations for this module (see src/i18n.rs).
+pub const MS: crate::i18n::Dict = &[
+    ("Go back", "Kembali"),
+    ("Home", "Laman utama"),
+    ("Not found", "Tidak dijumpai"),
+    ("That page or record doesn't exist.", "Halaman atau rekod itu tidak wujud."),
+    ("No access", "Tiada akses"),
+    ("Your role doesn't allow this.", "Peranan anda tidak membenarkan ini."),
+    ("Check your input", "Semak input anda"),
+    ("Something went wrong", "Ada masalah"),
+    ("The error has been logged.", "Ralat telah direkodkan."),
+];

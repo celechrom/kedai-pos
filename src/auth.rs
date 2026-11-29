@@ -21,6 +21,7 @@ use sqlx::SqlitePool;
 
 use crate::{
     error::{bad, AppError, AppResult},
+    i18n::t,
     money,
     state::AppState,
     timeutil,
@@ -64,11 +65,16 @@ pub struct Business {
     pub receipt_footer: String,
     pub receipt_show_customer: bool,
     pub receipt_show_notes: bool,
+    pub feat_open_tickets: bool,
+    /// en | ms
+    pub language: String,
+    pub feat_weight_barcodes: bool,
 }
 
 pub const BUSINESS_COLUMNS: &str = "id, name, country, currency_symbol, currency_decimals, tz_offset_min, \
     loyalty_percent, feat_shifts, feat_timeclock, feat_dining_options, feat_low_stock_alerts, \
-    feat_negative_stock_alerts, receipt_header, receipt_footer, receipt_show_customer, receipt_show_notes";
+    feat_negative_stock_alerts, receipt_header, receipt_footer, receipt_show_customer, receipt_show_notes, \
+    feat_open_tickets, language, feat_weight_barcodes";
 
 /// Who is making the request, for which business, and what they may do.
 #[derive(Debug, Clone)]
@@ -111,6 +117,17 @@ impl Ctx {
 
     pub fn decimals(&self) -> u32 {
         self.biz.currency_decimals as u32
+    }
+    /// Translate fixed text into the business's language (English is the key).
+    pub fn t(&self, s: &'static str) -> &'static str {
+        crate::i18n::tr(&self.biz.language, s)
+    }
+    /// Translate a template and fill its `{}` placeholders in order.
+    pub fn tf(&self, template: &'static str, args: &[&dyn std::fmt::Display]) -> String {
+        crate::i18n::trf(&self.biz.language, template, args)
+    }
+    pub fn lang(&self) -> &str {
+        &self.biz.language
     }
     /// "RM12.50"
     pub fn money(&self, minor: i64) -> String {
@@ -255,20 +272,20 @@ pub fn router() -> Router<AppState> {
 
 fn login_form(err: Option<&str>, email: &str) -> Markup {
     html! {
-        h1 { "Sign in" }
-        p.muted { "Sign in to your Kedai back office." }
+        h1 { (t("Sign in")) }
+        p.muted { (t("Sign in to your Sini Mart back office.")) }
         @if let Some(e) = err { p.alert { (e) } }
         form.stack method="post" action="/login" {
-            label.field { span { "Email" } input type="email" name="email" value=(email) required autofocus; }
-            label.field { span { "Password" } input type="password" name="password" required; }
-            button.btn.primary type="submit" { "Sign in" }
+            label.field { span { (t("Email")) } input type="email" name="email" value=(email) required autofocus; }
+            label.field { span { (t("Password")) } input type="password" name="password" required; }
+            button.btn.primary type="submit" { (t("Sign in")) }
         }
-        p.muted { "New here? " a href="/register" { "Create a business account" } }
+        p.muted { (t("New here?")) " " a href="/register" { (t("Create a business account")) } }
     }
 }
 
 async fn login_page() -> Html<String> {
-    ui::auth_page("Sign in", login_form(None, ""))
+    ui::auth_page(t("Sign in"), login_form(None, ""))
 }
 
 #[derive(Deserialize)]
@@ -291,7 +308,7 @@ async fn login_submit(State(st): State<AppState>, jar: CookieJar, Form(f): Form<
             let token = create_session(&st.db, eid, bid).await?;
             Ok((jar.add(session_cookie(token)), Redirect::to("/")).into_response())
         }
-        _ => Ok(ui::auth_page("Sign in", login_form(Some("Wrong email or password."), f.email.trim())).into_response()),
+        _ => Ok(ui::auth_page(t("Sign in"), login_form(Some(t("Wrong email or password.")), f.email.trim())).into_response()),
     }
 }
 
@@ -305,26 +322,29 @@ async fn logout(State(st): State<AppState>, jar: CookieJar) -> AppResult<Respons
 fn register_form(err: Option<&str>, f: Option<&RegisterForm>) -> Markup {
     let v = |g: fn(&RegisterForm) -> &str| f.map(g).unwrap_or("").to_string();
     html! {
-        h1 { "Create your business" }
-        p.muted { "This sets up your back office with one store, one POS device and the owner account." }
+        h1 { (t("Create your business")) }
+        p.muted { (t("This sets up your back office with one store, one POS device and the owner account.")) }
         @if let Some(e) = err { p.alert { (e) } }
         form.stack method="post" action="/register" {
-            label.field { span { "Business name" } input name="business" value=(v(|f| &f.business)) required autofocus; }
-            label.field { span { "Your name" } input name="name" value=(v(|f| &f.name)) required; }
-            label.field { span { "Email" } input type="email" name="email" value=(v(|f| &f.email)) required; }
-            label.field { span { "Password (at least 8 characters)" } input type="password" name="password" minlength="8" required; }
+            label.field { span { (t("Business name")) } input name="business" value=(v(|f| &f.business)) required autofocus; }
+            label.field { span { (t("Your name")) } input name="name" value=(v(|f| &f.name)) required; }
+            label.field { span { (t("Email")) } input type="email" name="email" value=(v(|f| &f.email)) required; }
+            label.field { span { (t("Password (at least 8 characters)")) } input type="password" name="password" minlength="8" required; }
             div.grid2 {
-                label.field { span { "Currency symbol" } input name="currency" value=(f.map(|f| f.currency.as_str()).unwrap_or("RM")) required maxlength="5"; }
-                label.field { span { "UTC offset (hours)" } input name="utc_offset" value=(f.map(|f| f.utc_offset.as_str()).unwrap_or("8")) required; }
+                label.field { span { (t("Currency symbol")) } input name="currency" value=(f.map(|f| f.currency.as_str()).unwrap_or("RM")) required maxlength="5"; }
+                label.field { span { (t("UTC offset (hours)")) } input name="utc_offset" value=(f.map(|f| f.utc_offset.as_str()).unwrap_or("8")) required; }
             }
-            button.btn.primary type="submit" { "Create account" }
+            label.field { span { (t("Language")) } select name="language" {
+                @for (code, name) in crate::i18n::LANGUAGES { option value=(code) selected[*code == crate::i18n::current()] { (name) } }
+            } }
+            button.btn.primary type="submit" { (t("Create account")) }
         }
-        p.muted { "Already have an account? " a href="/login" { "Sign in" } }
+        p.muted { (t("Already have an account?")) " " a href="/login" { (t("Sign in")) } }
     }
 }
 
 async fn register_page() -> Html<String> {
-    ui::auth_page("Create account", register_form(None, None))
+    ui::auth_page(t("Create account"), register_form(None, None))
 }
 
 #[derive(Deserialize)]
@@ -335,6 +355,8 @@ struct RegisterForm {
     password: String,
     currency: String,
     utc_offset: String,
+    #[serde(default)]
+    language: String,
 }
 
 /// Owner, Administrator, Manager and Cashier roles with sensible defaults.
@@ -439,16 +461,16 @@ pub async fn seed_business(
 }
 
 async fn register_submit(State(st): State<AppState>, jar: CookieJar, Form(f): Form<RegisterForm>) -> AppResult<Response> {
-    let err = |m: &str| Ok(ui::auth_page("Create account", register_form(Some(m), Some(&f))).into_response());
+    let err = |m: &str| Ok(ui::auth_page(t("Create account"), register_form(Some(m), Some(&f))).into_response());
     if f.business.trim().is_empty() || f.name.trim().is_empty() || !f.email.contains('@') {
-        return err("Fill in the business name, your name and a valid email.");
+        return err(t("Fill in the business name, your name and a valid email."));
     }
     if f.password.len() < 8 {
-        return err("The password must be at least 8 characters.");
+        return err(t("The password must be at least 8 characters."));
     }
-    let Ok(hours) = f.utc_offset.trim().parse::<f64>() else { return err("The UTC offset must be a number of hours, like 8 or -5.") };
+    let Ok(hours) = f.utc_offset.trim().parse::<f64>() else { return err(t("The UTC offset must be a number of hours, like 8 or -5.")) };
     if !(-12.0..=14.0).contains(&hours) {
-        return err("The UTC offset must be between -12 and 14 hours.");
+        return err(t("The UTC offset must be between -12 and 14 hours."));
     }
     let taken: Option<i64> =
         sqlx::query_scalar("SELECT id FROM employees WHERE lower(email) = lower(?) AND password_hash IS NOT NULL")
@@ -456,7 +478,7 @@ async fn register_submit(State(st): State<AppState>, jar: CookieJar, Form(f): Fo
             .fetch_optional(&st.db)
             .await?;
     if taken.is_some() {
-        return err("An account with this email already exists. Sign in instead.");
+        return err(t("An account with this email already exists. Sign in instead."));
     }
     let hash = hash_password(&f.password)?;
     let mut tx = st.db.begin().await?;
@@ -470,6 +492,33 @@ async fn register_submit(State(st): State<AppState>, jar: CookieJar, Form(f): Fo
         (hours * 60.0).round() as i64,
     )
     .await?;
+    let language = if f.language == "ms" { "ms" } else { "en" };
+    // Retail defaults: no dining options, Malaysian 5-sen cash rounding for ringgit shops.
+    sqlx::query("UPDATE businesses SET language = ?, feat_dining_options = 0 WHERE id = ?").bind(language).bind(bid).execute(&mut *tx).await?;
+    if f.currency.trim().eq_ignore_ascii_case("RM") {
+        sqlx::query("UPDATE payment_types SET rounding = 5 WHERE business_id = ? AND method = 'cash'").bind(bid).execute(&mut *tx).await?;
+    }
+    if language == "ms" {
+        // starting names in Malay for a Malay business
+        for (table, en, ms) in [
+            ("dining_options", "Dine in", "Makan di sini"),
+            ("dining_options", "Takeout", "Bungkus"),
+            ("dining_options", "Delivery", "Penghantaran"),
+            ("payment_types", "Cash", "Tunai"),
+            ("payment_types", "Card", "Kad"),
+            ("roles", "Owner", "Pemilik"),
+            ("roles", "Administrator", "Pentadbir"),
+            ("roles", "Manager", "Pengurus"),
+            ("roles", "Cashier", "Juruwang"),
+        ] {
+            sqlx::query(&format!("UPDATE {table} SET name = ? WHERE business_id = ? AND name = ?"))
+                .bind(ms)
+                .bind(bid)
+                .bind(en)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     tx.commit().await?;
     let token = create_session(&st.db, eid, bid).await?;
     Ok((jar.add(session_cookie(token)), Redirect::to("/")).into_response())
@@ -478,8 +527,45 @@ async fn register_submit(State(st): State<AppState>, jar: CookieJar, Form(f): Fo
 /// For forms that change an employee's password.
 pub fn validate_password(pw: &str) -> AppResult<()> {
     if pw.len() < 8 {
-        Err(bad("The password must be at least 8 characters."))
+        Err(bad(t("The password must be at least 8 characters.")))
     } else {
         Ok(())
     }
 }
+
+/// Malay translations for this module (see src/i18n.rs).
+pub const MS: crate::i18n::Dict = &[
+    ("Sign in", "Log masuk"),
+    ("Sign in to your Sini Mart back office.", "Log masuk ke pejabat belakang Sini Mart anda."),
+    ("Password", "Kata laluan"),
+    ("New here?", "Baru di sini?"),
+    ("Create a business account", "Cipta akaun perniagaan"),
+    ("Wrong email or password.", "E-mel atau kata laluan salah."),
+    ("Create your business", "Cipta perniagaan anda"),
+    (
+        "This sets up your back office with one store, one POS device and the owner account.",
+        "Ini menyediakan pejabat belakang anda dengan satu kedai, satu peranti POS dan akaun pemilik.",
+    ),
+    ("Business name", "Nama perniagaan"),
+    ("Your name", "Nama anda"),
+    ("Password (at least 8 characters)", "Kata laluan (sekurang-kurangnya 8 aksara)"),
+    ("Currency symbol", "Simbol mata wang"),
+    ("UTC offset (hours)", "Zon masa UTC (jam)"),
+    ("Language", "Bahasa"),
+    ("Create account", "Cipta akaun"),
+    ("Already have an account?", "Sudah ada akaun?"),
+    ("Fill in the business name, your name and a valid email.", "Isikan nama perniagaan, nama anda dan e-mel yang sah."),
+    ("The password must be at least 8 characters.", "Kata laluan mesti sekurang-kurangnya 8 aksara."),
+    ("The UTC offset must be a number of hours, like 8 or -5.", "Zon masa UTC mesti nombor jam, seperti 8 atau -5."),
+    ("The UTC offset must be between -12 and 14 hours.", "Zon masa UTC mesti antara -12 dan 14 jam."),
+    ("An account with this email already exists. Sign in instead.", "Akaun dengan e-mel ini sudah wujud. Sila log masuk."),
+    // permission labels (shown on the access rights screen)
+    ("View sales reports", "Lihat laporan jualan"),
+    ("Cancel receipts", "Batalkan resit"),
+    ("Manage items, categories, modifiers and discounts", "Urus item, kategori, pengubah suai dan diskaun"),
+    ("Manage employees, roles and timecards", "Urus pekerja, peranan dan kad masa"),
+    ("Manage customers", "Urus pelanggan"),
+    ("Manage API tokens and webhooks", "Urus token API dan webhook"),
+    ("POS: apply discounts", "POS: guna diskaun"),
+    ("POS: view all receipts", "POS: lihat semua resit"),
+];
