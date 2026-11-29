@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sini Mart · Retail POS for Malaysian shops</title>
+<meta name="description" content="Sini Mart: a retail point of sale and back office for Malaysian shops, in English and Bahasa Melayu. Try the live demo.">
+<meta name="theme-color" content="#ff7518">
+<link rel="icon" type="image/png" href="demo/static/brand/icon-192.png">
+<style>
+  :root {
+    --brand: #ff7518; --brand-strong: #e8640c; --brand-ink: #1b1b1f; --brand-soft: #fff0e4;
+    --accent: #0b5cad; --accent-soft: #e6effa;
+    --bg: #ffffff; --panel: #ffffff; --soft: #f6f5f3; --ink: #1f2328; --muted: #5f646b; --line: #e7e3de;
+    --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #141311; --panel: #1e1c19; --soft: #1a1816; --ink: #ecebe8; --muted: #a39f98; --line: #34302b; --brand-soft: #3a2415; --accent: #6aa7ff; --accent-soft: #1b2a42; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body { font: 16px/1.55 var(--font); background: var(--bg); color: var(--ink); }
+  a { color: var(--accent); }
+  img { max-width: 100%; display: block; }
+  .wrap { width: min(1120px, 100% - 32px); margin: 0 auto; }
+  header.top { position: sticky; top: 0; z-index: 10; background: var(--brand); color: var(--brand-ink); }
+  header.top .wrap { display: flex; align-items: center; gap: 12px; height: 60px; }
+  header.top .name { font-weight: 800; font-size: 1.15rem; display: flex; align-items: center; gap: 8px; color: inherit; text-decoration: none; }
+  header.top .name img { height: 38px; width: auto; }
+  header.top nav { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+  .pill { border: 0; border-radius: 999px; padding: 7px 14px; font: 600 14px var(--font); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+  .pill.ghost { background: rgba(255,255,255,.25); color: var(--brand-ink); }
+  .pill.on { background: #fff; color: var(--brand-ink); }
+  .hero { background: linear-gradient(180deg, var(--brand) 0 62%, var(--bg) 62%); padding: 28px 0 0; }
+  .hero .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 18px 50px rgba(0,0,0,.14); overflow: hidden;
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+  .hero .copy { padding: 36px 32px; display: grid; gap: 16px; align-content: center; }
+  .hero .copy img { width: 240px; border-radius: 12px; }
+  h1 { font-size: clamp(1.8rem, 3.6vw, 2.6rem); line-height: 1.12; margin: 0; letter-spacing: -.01em; }
+  .lead { color: var(--muted); font-size: 1.08rem; margin: 0; }
+  .cta { display: flex; flex-wrap: wrap; gap: 10px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 18px; border-radius: 10px; font-weight: 700; text-decoration: none; border: 1px solid var(--line); color: var(--ink); background: var(--panel); }
+  .btn.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
+  .btn.primary:hover { background: var(--brand-strong); }
+  .btn.blue { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .hero .shot { background: var(--soft); border-left: 1px solid var(--line); }
+  .hero .shot img { width: 100%; height: 100%; object-fit: cover; object-position: left top; }
+  section { padding: 56px 0 8px; }
+  h2 { font-size: clamp(1.4rem, 2.6vw, 1.9rem); margin: 0 0 8px; }
+  .sub { color: var(--muted); margin: 0 0 24px; max-width: 70ch; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .feat { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .feat b { display: block; margin-bottom: 4px; }
+  .feat p { margin: 0; color: var(--muted); font-size: .95rem; }
+  .feat .ic { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: var(--brand-soft); color: var(--brand-strong); font-weight: 800; margin-bottom: 10px; }
+  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  figure img { aspect-ratio: 16 / 10; object-fit: cover; object-position: left top; width: 100%; border-bottom: 1px solid var(--line); }
+  figcaption { padding: 12px 14px; font-size: .95rem; }
+  figcaption b { display: block; }
+  figcaption span { color: var(--muted); }
+  .my { background: var(--brand-soft); border-radius: 18px; padding: 28px; display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+  .my div b { display: block; }
+  .my div span { color: var(--muted); font-size: .95rem; }
+  .try { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .try .feat { display: grid; gap: 10px; align-content: start; }
+  .try ol { margin: 0; padding-left: 20px; color: var(--muted); }
+  code { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; font-size: .9em; }
+  footer { margin-top: 56px; padding: 28px 0 40px; border-top: 1px solid var(--line); color: var(--muted); font-size: .92rem; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; }
+  [data-ms] { display: none; }
+  html[lang="ms"] [data-en] { display: none; }
+  html[lang="ms"] [data-ms] { display: revert; }
+  @media (max-width: 860px) {
+    .hero .card { grid-template-columns: 1fr; }
+    .hero .shot { border-left: 0; border-top: 1px solid var(--line); }
+    .hero .copy { padding: 24px 20px; }
+    .shots { grid-template-columns: 1fr; }
+    header.top .name span { display: none; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="name" href="./"><img src="demo/static/brand/mascot.png" alt="" width="32" height="38"><span>Sini Mart</span></a>
+    <nav>
+      <button class="pill" data-lang="en" type="button">EN</button>
+      <button class="pill" data-lang="ms" type="button">BM</button>
+      <a class="pill ghost" href="https://github.com/celechrom/kedai-pos">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="hero">
+  <div class="wrap">
+    <div class="card">
+      <div class="copy">
+        <img src="demo/static/brand/logo-banner.png" alt="Sini Mart">
+        <h1><span data-en>Retail POS for Malaysian shops</span><span data-ms>Sistem POS runcit untuk kedai Malaysia</span></h1>
+        <p class="lead">
+          <span data-en>Run your till, stock, staff and customers from one back office, in English or Bahasa Melayu. Built for minimarts, convenience stores and general retail.</span>
+          <span data-ms>Urus kaunter, stok, pekerja dan pelanggan dari satu pejabat belakang, dalam Bahasa Melayu atau English. Dibina untuk kedai mini, kedai serbaneka dan runcit.</span>
+        </p>
+        <div class="cta">
+          <a class="btn primary" data-demo="" href="demo/en/"><span data-en>Try the back office</span><span data-ms>Cuba pejabat belakang</span> →</a>
+          <a class="btn blue" data-demo="pos/" href="demo/en/pos/"><span data-en>Try the POS</span><span data-ms>Cuba POS</span> →</a>
+        </div>
+        <p class="lead" style="font-size:.9rem">
+          <span data-en>Live demo with a sample minimart. Nothing is saved.</span>
+          <span data-ms>Demo langsung dengan kedai mini contoh. Tiada apa disimpan.</span>
+        </p>
+      </div>
+      <div class="shot"><img src="img/sales.jpg" alt="Sales summary report" loading="eager"></div>
+    </div>
+  </div>
+</div>
+
+<main class="wrap">
+  <section>
+    <h2><span data-en>Everything a shop needs</span><span data-ms>Semua yang kedai perlukan</span></h2>
+    <p class="sub"><span data-en>A complete back office with a browser till that works with any barcode scanner.</span><span data-ms>Pejabat belakang lengkap dengan kaunter dalam pelayar yang berfungsi dengan mana-mana pengimbas kod bar.</span></p>
+    <div class="grid">
+      <div class="feat"><div class="ic">▤</div><b><span data-en>10 sales reports</span><span data-ms>10 laporan jualan</span></b><p><span data-en>Sales summary, by item, category, employee and payment type, receipts, discounts, taxes and shifts. Export any of them to CSV.</span><span data-ms>Ringkasan jualan, mengikut item, kategori, pekerja dan jenis pembayaran, resit, diskaun, cukai dan syif. Eksport ke CSV.</span></p></div>
+      <div class="feat"><div class="ic">▦</div><b><span data-en>Items and barcodes</span><span data-ms>Item dan kod bar</span></b><p><span data-en>Variants like size or flavour, SKUs, barcode shelf labels, bundles, CSV import and export, product photos.</span><span data-ms>Varian seperti saiz atau perisa, SKU, label rak berkod bar, pakej, import dan eksport CSV, gambar produk.</span></p></div>
+      <div class="feat"><div class="ic">⇅</div><b><span data-en>Inventory</span><span data-ms>Inventori</span></b><p><span data-en>Purchase orders (print, email, autofill low stock), transfers between stores, adjustments, stock counts, history and valuation.</span><span data-ms>Pesanan belian (cetak, e-mel, isi automatik stok rendah), pindahan antara kedai, pelarasan, kiraan stok, sejarah dan penilaian.</span></p></div>
+      <div class="feat"><div class="ic">☺</div><b><span data-en>Employees</span><span data-ms>Pekerja</span></b><p><span data-en>Roles and permissions, POS PINs, store access, timecards and hours worked.</span><span data-ms>Peranan dan kebenaran, PIN POS, akses kedai, kad masa dan jam bekerja.</span></p></div>
+      <div class="feat"><div class="ic">♥</div><b><span data-en>Customers and loyalty</span><span data-ms>Pelanggan dan kesetiaan</span></b><p><span data-en>Customer database, points earned on every purchase and spent at the till, visit history.</span><span data-ms>Pangkalan pelanggan, mata ganjaran dari setiap pembelian dan ditebus di kaunter, sejarah lawatan.</span></p></div>
+      <div class="feat"><div class="ic">⌁</div><b><span data-en>Scan-first till</span><span data-ms>Kaunter imbas dahulu</span></b><p><span data-en>Barcode and scale-label scanning, hold sale, split payments, refunds, shifts with cash counts, printable receipts.</span><span data-ms>Imbasan kod bar dan label penimbang, tahan jualan, bayaran berpecah, bayaran balik, syif dengan kiraan tunai, resit boleh cetak.</span></p></div>
+      <div class="feat"><div class="ic">⚙</div><b><span data-en>Multiple stores</span><span data-ms>Banyak kedai</span></b><p><span data-en>Per-store prices, stock and POS devices, with reports for one store or all.</span><span data-ms>Harga, stok dan peranti POS mengikut kedai, dengan laporan untuk satu atau semua kedai.</span></p></div>
+      <div class="feat"><div class="ic">{ }</div><b><span data-en>API and webhooks</span><span data-ms>API dan webhook</span></b><p><span data-en>A REST API with tokens and webhooks for sales, customers and stock, to connect accounting or e-commerce.</span><span data-ms>API REST dengan token dan webhook untuk jualan, pelanggan dan stok, untuk sambungan perakaunan atau e-dagang.</span></p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span data-en>Made for Malaysia</span><span data-ms>Dibuat untuk Malaysia</span></h2>
+    <div class="my">
+      <div><b><span data-en>5-sen cash rounding</span><span data-ms>Pembundaran tunai 5 sen</span></b><span><span data-en>Cash totals round to the nearest 5 sen automatically.</span><span data-ms>Jumlah tunai dibundarkan ke 5 sen terdekat secara automatik.</span></span></div>
+      <div><b><span data-en>Bahasa Melayu</span><span data-ms>Bahasa Melayu</span></b><span><span data-en>Every screen in BM or English, switchable any time.</span><span data-ms>Setiap skrin dalam BM atau English, boleh ditukar bila-bila masa.</span></span></div>
+      <div><b><span data-en>Sales tax ready</span><span data-ms>Sedia untuk cukai jualan</span></b><span><span data-en>Taxes included in the price or added on top, per item.</span><span data-ms>Cukai termasuk dalam harga atau ditambah, mengikut item.</span></span></div>
+      <div><b><span data-en>Ringgit everywhere</span><span data-ms>Ringgit di mana-mana</span></b><span><span data-en>RM prices, receipts and reports out of the box.</span><span data-ms>Harga, resit dan laporan dalam RM sedia ada.</span></span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span data-en>See it</span><span data-ms>Lihat sendiri</span></h2>
+    <p class="sub"><span data-en>Screens from the demo shop. Tap any of them to open the live demo.</span><span data-ms>Skrin dari kedai demo. Ketik mana-mana untuk membuka demo langsung.</span></p>
+    <div class="shots">
+      <figure><a data-demo="items/" href="demo/en/items/"><img src="img/items.jpg" alt="Item list" loading="lazy"></a><figcaption><b><span data-en>Item list</span><span data-ms>Senarai item</span></b><span><span data-en>Prices, cost, margin and stock, with low-stock alerts.</span><span data-ms>Harga, kos, margin dan stok, dengan amaran stok rendah.</span></span></figcaption></figure>
+      <figure><a data-demo="pos/" href="demo/en/pos/"><img src="img/pos-ms.jpg" alt="POS" loading="lazy"></a><figcaption><b><span data-en>The till (in Bahasa Melayu)</span><span data-ms>Kaunter</span></b><span><span data-en>Scan or tap items, hold sales, take cash with 5-sen rounding.</span><span data-ms>Imbas atau ketik item, tahan jualan, terima tunai dengan pembundaran 5 sen.</span></span></figcaption></figure>
+      <figure><a data-demo="inventory/purchase-orders/1/" href="demo/en/inventory/purchase-orders/1/"><img src="img/po.jpg" alt="Purchase order" loading="lazy"></a><figcaption><b><span data-en>Purchase orders</span><span data-ms>Pesanan belian</span></b><span><span data-en>Order from suppliers, receive stock, keep average cost right.</span><span data-ms>Pesan dari pembekal, terima stok, kekalkan kos purata yang betul.</span></span></figcaption></figure>
+      <figure><a data-demo="settings/payment-types/" href="demo/ms/settings/payment-types/"><img src="img/settings-ms.jpg" alt="Settings" loading="lazy"></a><figcaption><b><span data-en>Settings, in Bahasa Melayu</span><span data-ms>Tetapan</span></b><span><span data-en>Payment types with cash rounding and tips, taxes, stores and more.</span><span data-ms>Jenis pembayaran dengan pembundaran tunai dan tip, cukai, kedai dan lain-lain.</span></span></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2><span data-en>Try it</span><span data-ms>Cubalah</span></h2>
+    <div class="try">
+      <div class="feat">
+        <b><span data-en>Back office demo</span><span data-ms>Demo pejabat belakang</span></b>
+        <ol>
+          <li><span data-en>Browse a week of sales in Reports.</span><span data-ms>Lihat jualan seminggu di Laporan.</span></li>
+          <li><span data-en>Open items, inventory, employees and customers.</span><span data-ms>Buka item, inventori, pekerja dan pelanggan.</span></li>
+          <li><span data-en>Switch language from the blue bar at the top.</span><span data-ms>Tukar bahasa dari bar biru di atas.</span></li>
+        </ol>
+        <a class="btn primary" data-demo="" href="demo/en/"><span data-en>Open the back office</span><span data-ms>Buka pejabat belakang</span></a>
+      </div>
+      <div class="feat">
+        <b><span data-en>POS demo</span><span data-ms>Demo POS</span></b>
+        <ol>
+          <li><span data-en>Tap items, or type barcode 9556010000017 and press Enter.</span><span data-ms>Ketik item, atau taip kod bar 9556010000017 dan tekan Enter.</span></li>
+          <li><span data-en>Try scale label 2000420123400 (bananas, 1.234 kg).</span><span data-ms>Cuba label penimbang 2000420123400 (pisang, 1.234 kg).</span></li>
+          <li><span data-en>Charge, pay cash, and see the 5-sen rounding and change.</span><span data-ms>Caj, bayar tunai, dan lihat pembundaran 5 sen dan baki.</span></li>
+          <li><span data-en>Switch cashier with PIN 1111, or hold a sale.</span><span data-ms>Tukar juruwang dengan PIN 1111, atau tahan jualan.</span></li>
+        </ol>
+        <a class="btn blue" data-demo="pos/" href="demo/en/pos/"><span data-en>Open the POS</span><span data-ms>Buka POS</span></a>
+      </div>
+      <div class="feat">
+        <b><span data-en>Run your own</span><span data-ms>Jalankan sendiri</span></b>
+        <p style="margin:0;color:var(--muted)"><span data-en>Sini Mart is a single Rust program with a SQLite database. Run it on any server with</span><span data-ms>Sini Mart ialah satu program Rust dengan pangkalan data SQLite. Jalankan pada mana-mana pelayan dengan</span> <code>cargo run --release</code><span data-en>, or deploy it to Render with one click from the repository.</span><span data-ms>, atau lancarkan ke Render dengan satu klik dari repositori.</span></p>
+        <a class="btn" href="https://github.com/celechrom/kedai-pos"><span data-en>View on GitHub</span><span data-ms>Lihat di GitHub</span></a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© Sini Mart</span>
+    <span><span data-en>The demo runs entirely in your browser with sample data.</span><span data-ms>Demo berjalan sepenuhnya dalam pelayar anda dengan data contoh.</span></span>
+    <a href="https://github.com/celechrom/kedai-pos">GitHub</a>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var stored = null;
+  try { stored = localStorage.getItem('sm-lang'); } catch (e) {}
+  var lang = stored || ((navigator.language || '').toLowerCase().indexOf('ms') === 0 ? 'ms' : 'en');
+  function set(l) {
+    lang = l;
+    document.documentElement.lang = l;
+    try { localStorage.setItem('sm-lang', l); } catch (e) {}
+    document.querySelectorAll('[data-lang]').forEach(function (b) { b.classList.toggle('on', b.dataset.lang === l); b.classList.toggle('ghost', b.dataset.lang !== l); });
+    document.querySelectorAll('[data-demo]').forEach(function (a) {
+      var fixed = a.getAttribute('href').match(/^demo\/(en|ms)\/settings\//);
+      a.setAttribute('href', 'demo/' + (fixed ? 'ms' : l) + '/' + a.dataset.demo);
+    });
+  }
+  document.querySelectorAll('[data-lang]').forEach(function (b) { b.addEventListener('click', function () { set(b.dataset.lang); }); });
+  set(lang);
+})();
+</script>
+</body>
+</html>
