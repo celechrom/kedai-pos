@@ -145,7 +145,7 @@
     });
     if (!items.length) { g.appendChild(h('p', { class: 'muted', text: D.items.length ? T('No items match.') : T('No items yet. Add items in the back office.') })); return; }
     items.forEach(function (it) {
-      g.appendChild(h('button', { class: 'tile', type: 'button', onclick: function () { pickItem(it); } },
+      g.appendChild(h('button', { class: 'tile', type: 'button', 'aria-label': it.name + ', ' + priceText(it), onclick: function () { pickItem(it); } },
         face(it), h('div', { class: 'cap' }, h('b', { text: it.name }), h('small', { text: priceText(it) }))));
     });
   }
